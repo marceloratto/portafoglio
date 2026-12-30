@@ -526,7 +526,14 @@ function totaisMes(m) {
 function mediaDesp(m, n = 3) { let s = 0, k = 0; for (let i = 1; i <= n; i++) { const t = totaisMes(addMes(m, -i)); if (t.desp > 0) { s += t.desp; k++; } } return k ? s / k : 0; }
 function sobraMedia(m, n = 3) { let s = 0, k = 0; for (let i = 1; i <= n; i++) { const t = totaisMes(addMes(m, -i)); if (t.desp > 0 || t.rec > 0) { s += t.rec - t.desp; k++; } } return k ? s / k : 0; }
 function vencimentoFixa(f, m) { const [y, mm] = m.split('-').map(Number); const ult = new Date(y, mm, 0).getDate(); return m + '-' + String(Math.min(f.dia || 1, ult)).padStart(2, '0'); }
-function fixasVisiveis(m) { m = m || ui.mes; return S.fixas.filter(f => f.ativa !== false && passaPessoa(f.dono || 'casal') && (!f.desde || f.desde <= m)); }
+// conta fixa pode repetir a cada N meses, contados a partir de um mês em que vence (mesBase)
+const PERIODOS = [['1', 'Todo mês', ''], ['2', 'A cada 2 meses', 'bimestral'], ['3', 'A cada 3 meses', 'trimestral'], ['4', 'A cada 4 meses', 'quadrimestral'], ['6', 'A cada 6 meses', 'semestral'], ['12', 'Uma vez por ano', 'anual']];
+const nomePeriodo = f => PERIODOS.find(p => +p[0] === (+f.cada || 1))?.[2] || '';
+const mesNum = m => +m.slice(0, 4) * 12 + +m.slice(5, 7);
+const venceNoMes = (f, m) => (+f.cada || 1) === 1 || (mesNum(m) - mesNum(f.mesBase || f.desde || m)) % +f.cada === 0;
+function proximoMes(f, m) { let k = f.desde && f.desde > m ? f.desde : m; for (let i = 0; i < 12 && !venceNoMes(f, k); i++) k = addMes(k, 1); return k; }
+// o que já foi pago num mês continua aparecendo nele, mesmo se a periodicidade mudar depois
+function fixasVisiveis(m) { m = m || ui.mes; return S.fixas.filter(f => f.ativa !== false && passaPessoa(f.dono || 'casal') && (!f.desde || f.desde <= m) && (venceNoMes(f, m) || S.pagFixas[m]?.[f.id])); }
 function saldoMeta(mt) { return (mt.saldo || 0) + S.investimentos.filter(i => i.meta === mt.id).reduce((s, i) => s + (i.atual || 0), 0); }
 function aplicarRegras(desc) {
   const d = norm(desc);
@@ -1649,6 +1656,8 @@ function vFixas(el) {
   const m = ui.mes, fx = fixasVisiveis().sort((a, b) => (a.dia || 0) - (b.dia || 0)), pg = S.pagFixas[m] || {};
   const prev = fx.reduce((s, f) => s + (f.valor || 0), 0), pago = fx.reduce((s, f) => s + (pg[f.id]?.valor || 0), 0);
   const inativas = S.fixas.filter(f => f.ativa === false);
+  const outras = S.fixas.filter(f => f.ativa !== false && passaPessoa(f.dono || 'casal') && !fx.includes(f))
+    .map(f => ({f, prox: vencimentoFixa(f, proximoMes(f, m))})).sort((a, b) => a.prox.localeCompare(b.prox));
   el.innerHTML = topo('Contas fixas', {mes: true, extra: '<button class="btn pri" id="bnova">+ Nova conta fixa</button>'}) + `
   <div class="grid g3">
     <div class="card kpi"><div class="lb">Previsto no mês</div><div class="v">${fmtR(prev)}</div><div class="s">${fx.length} contas ativas</div></div>
@@ -1658,13 +1667,16 @@ function vFixas(el) {
   <div class="card" style="margin-top:16px">
     ${fx.length ? `<div class="tw"><table class="t"><thead><tr><th>Vence</th><th>Conta</th><th>Categoria</th><th>Pagar por</th>${S.pessoas.length > 1 ? '<th>De quem</th>' : ''}<th>Boleto vem de</th><th class="r">Previsto</th><th>Situação</th><th></th></tr></thead><tbody>
     ${fx.map(f => { const p = pg[f.id]; const v = vencimentoFixa(f, m); const d = diasEntre(hoje(), v); const fi = S.filhos.find(x => x.id === f.filho); const rec = S.cobrancas[m]?.[f.id];
-      return `<tr><td><b>${String(f.dia).padStart(2, '0')}</b></td><td>${esc(f.nome)}${f.privado ? ' 🔒' : ''}${f.obs ? `<div class="small muted">${esc(f.obs)}</div>` : ''}</td><td class="small">${esc(cat(f.cat).nome)}</td><td class="small">${esc(conta(f.conta)?.nome || f.forma || '')}</td>${S.pessoas.length > 1 ? `<td class="small">${esc(nomePessoa(f.dono || 'casal'))}</td>` : ''}
+      return `<tr><td><b>${String(f.dia).padStart(2, '0')}</b></td><td>${esc(f.nome)}${f.privado ? ' 🔒' : ''}${nomePeriodo(f) ? ` <span class="tag">${nomePeriodo(f)}</span>` : ''}${f.obs ? `<div class="small muted">${esc(f.obs)}</div>` : ''}</td><td class="small">${esc(cat(f.cat).nome)}</td><td class="small">${esc(conta(f.conta)?.nome || f.forma || '')}</td>${S.pessoas.length > 1 ? `<td class="small">${esc(nomePessoa(f.dono || 'casal'))}</td>` : ''}
       <td class="small">${fi ? esc(fi.nome) + (p ? '' : rec ? ' <span class="tag ok">recebido</span>' : ' <span class="tag warn">aguardando</span>') : '·'}</td>
       <td class="r">${fmtR(f.valor)}</td>
       <td>${p ? `<span class="tag ok">pago ${fmtData(p.data)} · ${fmtR(p.valor)}</span>` : d < 0 ? `<span class="tag red">vencida</span>` : d <= 5 ? `<span class="tag warn">vence em ${d}d</span>` : '<span class="tag">em aberto</span>'}</td>
       <td class="r" style="white-space:nowrap">${p ? `<button class="btn sm ghost" data-desf="${f.id}">Desfazer</button>` : `<button class="btn sm" data-pagar="${f.id}">Pagar</button>`} <button class="btn sm ghost" data-ed="${f.id}">Editar</button></td></tr>`; }).join('')}
-    </tbody></table></div>` : '<div class="vazio">Cadastre aluguel/condomínio, luz, água, internet, escola, plano de saúde, seguros, assinaturas… e acompanhe mês a mês o que já foi pago.</div>'}
+    </tbody></table></div>` : outras.length ? '<div class="vazio">Nenhuma conta vence neste mês.</div>' : '<div class="vazio">Cadastre aluguel/condomínio, luz, água, internet, escola, plano de saúde, seguros, assinaturas… e acompanhe mês a mês o que já foi pago.</div>'}
   </div>
+  ${outras.length ? `<div class="card" style="margin-top:16px"><h3>Não vencem neste mês</h3><div class="tw"><table class="t"><tbody>
+    ${outras.map(({f, prox}) => `<tr><td>${esc(f.nome)}${f.privado ? ' 🔒' : ''} <span class="tag">${nomePeriodo(f) || 'mensal'}</span></td><td class="small muted">próximo em ${fmtData(prox)}</td><td class="r">${fmtR(f.valor)}</td><td class="r"><button class="btn sm ghost" data-ed="${f.id}">Editar</button></td></tr>`).join('')}
+    </tbody></table></div></div>` : ''}
   ${inativas.length ? `<div class="card" style="margin-top:16px"><h3>Desativadas</h3>${inativas.map(f => `<span class="tag" style="margin:2px;cursor:pointer" data-ed="${f.id}">${esc(f.nome)}</span>`).join('')}</div>` : ''}`;
   ligarTopo(el);
   el.querySelector('#bnova').onclick = () => editarFixa();
@@ -1681,6 +1693,8 @@ function editarFixa(f) {
     {k: 'nome', label: 'Nome', req: true, ph: 'Ex.: Condomínio, Luz, Escola do João'},
     {k: 'valor', label: 'Valor previsto (R$)', type: 'money', half: true},
     {k: 'dia', label: 'Dia do vencimento', type: 'number', min: 1, max: 31, half: true},
+    {k: 'cada', label: 'Repete', type: 'select', options: PERIODOS.map(p => [p[0], p[2] ? `${p[1]} (${p[2]})` : p[1]]), half: true},
+    {k: 'mesBase', label: 'Um mês em que vence', type: 'month', half: true, help: 'Só importa se não for todo mês.'},
     {k: 'cat', label: 'Categoria', type: 'select', options: optCats(['despesa', 'reserva']), vazio: '—', half: true},
     {k: 'conta', label: 'Paga por (conta/cartão)', type: 'select', options: optContas(), vazio: '— definir na hora —', half: true},
     ...(S.pessoas.length > 1 ? [{k: 'dono', label: 'De quem é a conta', type: 'select', options: optPessoas(), half: true}] : []),
@@ -1688,7 +1702,11 @@ function editarFixa(f) {
     {k: 'obs', label: 'Observação'},
     CAMPO_PRIV(),
     {k: 'ativa', label: 'Ativa', type: 'checkbox'},
-  ], f, v => { Object.assign(f, v); f.dia = Math.min(31, Math.max(1, +v.dia || 1)); if (novo) { f.id = uid(); f.desde = ui.mes < mesAtual() ? ui.mes : mesAtual(); S.fixas.push(f); } },
+  ], {...f, cada: f.cada || 1, mesBase: f.mesBase || ui.mes}, v => {
+    v.cada = +v.cada || 1;
+    if (v.cada > 1 && !v.mesBase) { toast('Informe um mês em que essa conta vence.'); return false; }
+    Object.assign(f, v); f.dia = Math.min(31, Math.max(1, +v.dia || 1)); if (novo) { f.id = uid(); f.desde = ui.mes < mesAtual() ? ui.mes : mesAtual(); S.fixas.push(f); }
+  },
   {aoExcluir: novo ? null : () => { S.fixas = S.fixas.filter(x => x.id !== f.id); }});
 }
 function pagarFixa(id, m) {
@@ -1709,10 +1727,10 @@ function pagarFixa(id, m) {
 /* =====================================================================
    FILHOS — cobrança das contas
    ===================================================================== */
-function pendenciasFilho(fi, m) { return S.fixas.filter(f => f.ativa !== false && (!f.desde || f.desde <= m) && f.filho === fi.id && !S.pagFixas[m]?.[f.id] && !S.cobrancas[m]?.[f.id]); }
+function pendenciasFilho(fi, m) { return S.fixas.filter(f => f.ativa !== false && (!f.desde || f.desde <= m) && venceNoMes(f, m) && f.filho === fi.id && !S.pagFixas[m]?.[f.id] && !S.cobrancas[m]?.[f.id]); }
 function abrirWhats(filhoId, m) {
   const fi = S.filhos.find(x => x.id === filhoId); const pend = pendenciasFilho(fi, m);
-  const lista = (pend.length ? pend : S.fixas.filter(f => f.filho === fi.id && f.ativa !== false)).map(f => `• ${f.nome} (vence dia ${f.dia})`).join('\n');
+  const lista = (pend.length ? pend : S.fixas.filter(f => f.filho === fi.id && f.ativa !== false && venceNoMes(f, m))).map(f => `• ${f.nome} (vence dia ${f.dia})`).join('\n');
   const txt = (S.config.msgWhats || '').replace(/\{nome\}/g, fi.nome.split(' ')[0]).replace(/\{mes\}/g, MESES[+m.slice(5) - 1]).replace(/\{lista\}/g, lista);
   const num = String(fi.whats || '').replace(/\D/g, ''); const tel = num.length <= 11 ? '55' + num : num;
   const box = modal(`<h3>Cobrar ${esc(fi.nome)}</h3><div class="filete"></div><div class="fld"><label>Mensagem</label><textarea class="in" id="wmsg" style="min-height:150px">${esc(txt)}</textarea></div>
@@ -1727,11 +1745,11 @@ function vFilhos(el) {
   const m = ui.mes;
   el.innerHTML = topo('Cobrança dos filhos', {mes: true, pessoa: false, extra: '<button class="btn pri" id="bnovo">+ Cadastrar filho</button>'}) + `
   <div class="small muted" style="margin:-6px 0 14px">Vincule as contas fixas ao filho que deve mandar o boleto (em <b>Contas fixas → Boleto enviado por</b>). A partir do dia de cobrança, o painel mostra quem está devendo envio, com a mensagem pronta para o WhatsApp.</div>
-  ${S.filhos.length ? '<div class="grid g2">' + S.filhos.map(fi => { const cs = S.fixas.filter(f => f.filho === fi.id && f.ativa !== false);
+  ${S.filhos.length ? '<div class="grid g2">' + S.filhos.map(fi => { const cs = S.fixas.filter(f => f.filho === fi.id && f.ativa !== false && (venceNoMes(f, m) || S.pagFixas[m]?.[f.id]));
     return `<div class="card"><h3>${esc(fi.nome)} <span class="x"><button class="btn sm ghost" data-ed="${fi.id}">Editar</button> <button class="btn sm wa" data-wa="${fi.id}">Cobrar no WhatsApp</button></span></h3>
       <div class="small muted" style="margin-bottom:8px">${fi.whats ? 'WhatsApp ' + esc(fi.whats) : 'sem WhatsApp cadastrado'} · cobrar a partir do dia ${fi.dia || 1}${fi.ultimaCobranca ? ' · última cobrança ' + fmtData(fi.ultimaCobranca.slice(0, 10)) : ''}</div>
       ${cs.length ? `<table class="t"><tbody>${cs.map(f => { const pg = S.pagFixas[m]?.[f.id], rec = S.cobrancas[m]?.[f.id];
-        return `<tr><td>${esc(f.nome)}<div class="small muted">vence dia ${f.dia} · ${fmtR(f.valor)}</div></td><td class="r">${pg ? '<span class="tag ok">paga</span>' : rec ? `<span class="tag ok">recebida</span> <button class="btn sm ghost" data-rec="${f.id}">desfazer</button>` : `<span class="tag warn">aguardando</span> <button class="btn sm" data-rec="${f.id}">Recebi</button>`}</td></tr>`; }).join('')}</tbody></table>` : '<div class="vazio small">Nenhuma conta vinculada.</div>'}</div>`; }).join('') + '</div>'
+        return `<tr><td>${esc(f.nome)}<div class="small muted">vence dia ${f.dia} · ${fmtR(f.valor)}</div></td><td class="r">${pg ? '<span class="tag ok">paga</span>' : rec ? `<span class="tag ok">recebida</span> <button class="btn sm ghost" data-rec="${f.id}">desfazer</button>` : `<span class="tag warn">aguardando</span> <button class="btn sm" data-rec="${f.id}">Recebi</button>`}</td></tr>`; }).join('')}</tbody></table>` : '<div class="vazio small">Nenhuma conta vinculada vence neste mês.</div>'}</div>`; }).join('') + '</div>'
     : '<div class="card"><div class="vazio">Cadastre seus filhos para lembrar de cobrar o envio das contas (escola, faculdade, aluguel, celular…).</div></div>'}`;
   ligarTopo(el);
   el.querySelector('#bnovo').onclick = () => editarFilho();
