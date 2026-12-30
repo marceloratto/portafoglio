@@ -1059,8 +1059,127 @@ function categoriaInterna(desc) {
   return '';
 }
 let IMP = null; // estado da importação em andamento
+async function lerArquivo(file, tipo, ref) {
+  const nome = file.name.toLowerCase(); let itens = [], totalLido = null, texto = '', mesArquivo = '';
+  if (nome.endsWith('.pdf')) {
+    const linhas = (await textoPdf(await file.arrayBuffer())).flat(); texto = linhas.join('\n');
+    const nomes = nomesPortadores();
+    const doPdf = mesDoPdf(linhas, tipo); if (tipo === 'fatura') mesArquivo = doPdf;
+    const r = lerLinhas(linhas, tipo, doPdf || (tipo === 'fatura' ? ref : mesAtual()), nomes); itens = r.itens; totalLido = r.totalLido;
+    if (tipo === 'extrato' && !doPdf) { // recalcula ano com base na maior data encontrada
+      const mx = itens.map(i => i.data.slice(0, 7)).sort().pop(); if (mx) itens = lerLinhas(linhas, tipo, mx > mesAtual() ? mesAtual() : mx).itens;
+    }
+  } else if (nome.endsWith('.xlsx')) {
+    const tab = await lerXLSX(await file.arrayBuffer()); texto = tab.map(l => l.filter(Boolean).join('   ')).join('\n');
+    itens = lerTabela(tab, tipo, nomesPortadores());
+    if (tipo === 'fatura') mesArquivo = mesDoTitulo(tab);
+  } else {
+    const txt = await lerTexto(file); texto = txt.slice(0, 20000);
+    itens = /<OFX>|OFXHEADER/i.test(txt) ? lerOFX(txt, tipo) : lerCSV(txt, tipo, nomesPortadores());
+  }
+  itens.forEach(i => i.desc = mascarar(i.desc));
+  // o mês escrito na própria fatura vale mais que o campo da tela
+  return {itens, totalLido, texto: mascarar(texto), mesArquivo, ref: mesArquivo || ref};
+}
+// na fatura o mês entra na chave: cobranças iguais de meses diferentes não são repetição
+const chaveImp = (contaId, l, tipo) => chaveDup(contaId, l) + (tipo === 'fatura' ? '|' + l.mesRef : '');
+function jaImportados(contaId, tipo) {
+  const doConta = S.lancamentos.filter(l => l.conta === contaId);
+  return {chaves: new Set(doConta.map(l => chaveImp(contaId, l, tipo))), fitids: new Set(S.lancamentos.filter(l => l.fitid).map(l => l.fitid))};
+}
+function preparar(itens, contaId, tipo, ref, ja) {
+  const vistos = new Set();
+  return itens.map(i => {
+    const mesRef = tipo === 'fatura' ? ref : i.data.slice(0, 7);
+    const k = chaveImp(contaId, {...i, mesRef}, tipo); const dup = ja.chaves.has(k) || !!(i.fitid && ja.fitids.has(i.fitid));
+    const repetidoNoArquivo = vistos.has(k); vistos.add(k);
+    const catId = categoriaInterna(i.desc) || aplicarRegras(i.desc);
+    // possível duplicata de conta fixa já marcada como paga manualmente
+    const dupFixa = !dup && S.lancamentos.some(l => l.origem === 'fixa' && l.mesRef === mesRef && Math.abs(Math.abs(l.valor) - Math.abs(i.valor)) < 0.01);
+    // quem paga: a seção do cartão adicional vale mais que a regra do estabelecimento
+    const doAdicional = i.secao && i.secao !== 'eu' ? i.secao : '';
+    const resp = doAdicional || regraQuem(i.desc) || (cat(catId).tipo === 'neutro' ? 'eu' : '');
+    return {...i, id: uid(), mesRef, cat: catId, resp, doAdicional: !!doAdicional, sel: !dup && !dupFixa, dup, dupFixa, repetidoNoArquivo};
+  });
+}
+const lancamentoDe = (i, contaId) => ({id: uid(), data: i.data, mesRef: i.mesRef, desc: i.desc, valor: Math.round(i.valor * 100) / 100, cat: i.cat, conta: contaId, parcela: i.parcela, origem: 'importado', fitid: i.fitid || undefined, resp: i.resp || '', autor: USER.nome});
+
+/* ---------------- pasta inteira: uma subpasta por cartão ou conta ---------------- */
+async function lerPasta(arquivos, progresso) {
+  const grupos = {}, ignorados = [];
+  for (const f of arquivos) {
+    const partes = (f.webkitRelativePath || f.name).split('/'), pasta = partes.length > 1 ? partes[partes.length - 2] : '';
+    if (/^(desktop\.ini|~\$)/i.test(f.name)) continue;
+    if (!pasta || /acerto/i.test(pasta) || !/\.(pdf|xlsx|ofx|qfx|csv)$/i.test(f.name)) { ignorados.push(pasta + '/' + f.name); continue; }
+    (grupos[pasta] = grupos[pasta] || []).push(f);
+  }
+  const lote = []; let n = 0; const total = Object.values(grupos).reduce((s, g) => s + g.length, 0);
+  for (const [pasta, fs] of Object.entries(grupos).sort()) {
+    const tipo = fs.some(f => /extrato/i.test(f.name)) || /extrato/i.test(pasta) ? 'extrato' : 'fatura';
+    // arquivo de outro cartão guardado na pasta errada: o "final NNNN" do nome destoa dos demais
+    const final = f => (f.name.match(/final[ _-]?(\d{4})/i) || [])[1] || '';
+    const cont = {}; fs.forEach(f => { if (final(f)) cont[final(f)] = (cont[final(f)] || 0) + 1; });
+    const comum = Object.keys(cont).sort((a, b) => cont[b] - cont[a])[0];
+    const g = {pasta, tipo, arquivos: []};
+    for (const f of fs.sort((a, b) => a.name.localeCompare(b.name))) {
+      progresso(`Lendo ${++n} de ${total}: ${pasta}/${f.name}`);
+      const a = {nome: f.name, itens: [], totalLido: null, mes: '', erro: ''};
+      if (final(f) && final(f) !== comum) a.erro = 'parece ser de outro cartão (final diferente): ignorado';
+      else try {
+        const r = await lerArquivo(f, tipo, '');
+        a.itens = r.itens; a.totalLido = r.totalLido; a.mes = tipo === 'fatura' ? r.mesArquivo : (r.itens.map(i => i.data.slice(0, 7)).sort().pop() || '');
+        if (!r.itens.length) a.erro = 'nenhum lançamento encontrado';
+        else if (tipo === 'fatura' && !r.mesArquivo) { a.erro = 'não achei o mês da fatura: importe este sozinho'; a.itens = []; }
+      } catch (e) { a.erro = 'não consegui ler: ' + (e.message || e); }
+      g.arquivos.push(a);
+    }
+    // conta já cadastrada com nome parecido
+    const alvo = norm(pasta), t = tipo === 'fatura' ? 'cartao' : 'banco';
+    g.conta = S.contas.find(c => c.tipo === t && (alvo.includes(norm(c.nome)) || norm(c.nome).includes(alvo)))?.id || '';
+    lote.push(g);
+  }
+  return {lote, ignorados};
+}
+function gravarLote(lote) {
+  let n = 0, rep = 0;
+  for (const g of lote) {
+    if (g.conta === '-') continue;
+    let contaId = g.conta;
+    if (!contaId) { contaId = uid(); S.contas.push({id: contaId, tipo: g.tipo === 'fatura' ? 'cartao' : 'banco', nome: g.pasta, dono: titular().id || 'casal'}); }
+    for (const a of g.arquivos) {
+      // recalculado a cada arquivo: o anterior já entrou
+      for (const i of preparar(a.itens, contaId, g.tipo, a.mes, jaImportados(contaId, g.tipo))) {
+        if (i.dup) { rep++; continue; }
+        S.lancamentos.push(lancamentoDe(i, contaId)); n++;
+      }
+    }
+  }
+  return {n, rep};
+}
+function vLote(el) {
+  const {lote, ignorados} = IMP; const erros = lote.flatMap(g => g.arquivos.filter(a => a.erro).map(a => `${g.pasta}/${a.nome}: ${a.erro}`));
+  el.innerHTML = topo('Revisar a pasta', {pessoa: false, extra: '<button class="btn" id="bcanc">Cancelar</button><button class="btn red" id="bimp">Importar tudo</button>'}) + `
+  ${erros.length ? `<div class="alert warn"><div class="tx"><b>${erros.length} arquivo(s) com aviso</b>${erros.map(e => `<span class="small">${esc(e)}</span><br>`).join('')}</div></div>` : ''}
+  <div class="card" style="margin-top:16px"><div class="tw"><table class="t"><thead><tr><th>Pasta</th><th>Tipo</th><th>Gravar em</th><th class="r">Arquivos</th><th>Meses</th><th class="r">Lançamentos</th><th>Conferência com o total</th></tr></thead><tbody>
+  ${lote.map((g, k) => { const bons = g.arquivos.filter(a => a.itens.length), meses = bons.map(a => a.mes).filter(Boolean).sort(); const com = bons.filter(a => a.totalLido != null);
+    const batem = com.filter(a => Math.abs(-a.itens.filter(i => !/PAGAMENTO (COM|EFETUADO|RECEBIDO|PELO)|PELO PAGAMENTO/.test(norm(i.desc))).reduce((s, i) => s + i.valor, 0) - a.totalLido) < 0.05).length;
+    const contas = optContas(g.tipo === 'fatura' ? 'cartao' : 'banco');
+    return `<tr><td><b>${esc(g.pasta)}</b></td><td class="small">${g.tipo === 'fatura' ? 'cartão' : 'extrato'}</td><td><select data-g="${k}"><option value="">criar “${esc(g.pasta)}”</option>${contas.map(([a, b]) => `<option value="${a}" ${g.conta === a ? 'selected' : ''}>${esc(b)}</option>`).join('')}<option value="-" ${g.conta === '-' ? 'selected' : ''}>não importar</option></select></td>
+      <td class="r">${bons.length} de ${g.arquivos.length}</td><td class="small">${meses.length ? nomeMesCurto(meses[0]) + ' a ' + nomeMesCurto(meses[meses.length - 1]) : '·'}</td><td class="r">${bons.reduce((s, a) => s + a.itens.length, 0)}</td><td class="small">${com.length ? batem + ' de ' + com.length + ' batem' : 'o arquivo não traz total'}</td></tr>`; }).join('')}
+  </tbody></table></div>
+  <div class="fld" style="margin-top:14px;max-width:420px"><label>Reembolsos já acertados até (mês)</label><input class="in" type="month" id="quit" value="${esc(cfgReemb().quitadoAte || '')}"><div class="help">O que for até este mês não aparece como pendente. Deixe vazio se nada foi acertado.</div></div>
+  ${ignorados.length ? `<div class="small muted">Fora da importação: ${ignorados.map(esc).join(', ')}</div>` : ''}</div>`;
+  el.querySelectorAll('[data-g]').forEach(x => x.onchange = () => lote[+x.dataset.g].conta = x.value);
+  el.querySelector('#bcanc').onclick = () => { IMP = null; render(); };
+  el.querySelector('#bimp').onclick = () => {
+    cfgReemb().quitadoAte = el.querySelector('#quit').value;
+    const {n, rep} = gravarLote(lote); IMP = null; salvar(true); ui.view = 'reembolsos'; render();
+    toast(`${n} lançamento(s) importado(s)` + (rep ? ` · ${rep} já existiam` : '') + '. Agora diga quem paga.', 6000);
+  };
+}
 function vImportar(el) {
   if (IMP && IMP.itens) return vRevisao(el);
+  if (IMP && IMP.lote) return vLote(el);
   const cartoes = optContas('cartao'), bancos = optContas('banco');
   el.innerHTML = topo('Importar faturas e extratos', {pessoa: false}) + `
   <div class="grid g2">
@@ -1073,6 +1192,10 @@ function vImportar(el) {
       <div class="drop" id="drop"><b>Clique para escolher</b> ou arraste aqui<br><span class="small muted">PDF, XLSX, OFX ou CSV da fatura/extrato</span></div>
       <input type="file" id="imfile" accept=".pdf,.ofx,.qfx,.csv,.txt,.xlsx" class="hidden">
       <div class="erro" id="imerr"></div>
+      <h3 style="margin-top:18px">Ou a pasta inteira de uma vez</h3>
+      <div class="small muted" style="margin-bottom:8px">Escolha a pasta que tem uma subpasta para cada cartão ou conta. Você confere antes de gravar.</div>
+      <button class="btn pri" id="bpasta">Escolher pasta</button><input type="file" id="impasta" webkitdirectory multiple class="hidden">
+      <div class="small muted" id="improg" style="margin-top:8px"></div>
     </div>
     <div class="card">
       <h3>Como funciona</h3>
@@ -1102,50 +1225,26 @@ function vImportar(el) {
   drop.ondragleave = () => drop.classList.remove('on');
   drop.ondrop = e => { e.preventDefault(); drop.classList.remove('on'); if (e.dataTransfer.files[0]) processar(e.dataTransfer.files[0]); };
   inp.onchange = () => inp.files[0] && processar(inp.files[0]);
+  const pasta = el.querySelector('#impasta');
+  el.querySelector('#bpasta').onclick = () => pasta.click();
+  pasta.onchange = async () => {
+    if (!pasta.files.length) return;
+    const prog = el.querySelector('#improg'); el.querySelector('#bpasta').disabled = true;
+    const r = await lerPasta([...pasta.files], t => prog.textContent = t);
+    if (!S) return;
+    if (!r.lote.length) { prog.textContent = 'Não achei subpastas com faturas ou extratos.'; el.querySelector('#bpasta').disabled = false; return; }
+    IMP = r; render();
+  };
   async function processar(file) {
     const err = el.querySelector('#imerr'); const contaId = el.querySelector('#imconta').value;
     if (!contaId) { err.textContent = 'Cadastre e escolha o cartão/conta de destino primeiro.'; return; }
     let ref = el.querySelector('#imref').value || mesAtual();
     err.textContent = 'Lendo ' + file.name + '…'; err.style.color = 'var(--cinza4)';
     try {
-      const nome = file.name.toLowerCase(); let itens = [], totalLido = null, texto = '', mesArquivo = '';
-      if (nome.endsWith('.pdf')) {
-        const pags = await textoPdf(await file.arrayBuffer());
-        const linhas = pags.flat(); texto = linhas.join('\n');
-        const nomes = nomesPortadores();
-        const doPdf = mesDoPdf(linhas, tipo); if (tipo === 'fatura') mesArquivo = doPdf;
-        const r = lerLinhas(linhas, tipo, doPdf || (tipo === 'fatura' ? ref : mesAtual()), nomes); itens = r.itens; totalLido = r.totalLido;
-        if (tipo === 'extrato' && !doPdf) { // recalcula ano com base na maior data encontrada
-          const mx = itens.map(i => i.data.slice(0, 7)).sort().pop(); if (mx) { const r2 = lerLinhas(linhas, tipo, mx > mesAtual() ? mesAtual() : mx); itens = r2.itens; }
-        }
-      } else if (nome.endsWith('.xlsx')) {
-        const tab = await lerXLSX(await file.arrayBuffer()); texto = tab.map(l => l.filter(Boolean).join('   ')).join('\n');
-        itens = lerTabela(tab, tipo, nomesPortadores());
-        if (tipo === 'fatura') mesArquivo = mesDoTitulo(tab);
-      } else {
-        const txt = await lerTexto(file); texto = txt.slice(0, 20000);
-        itens = /<OFX>|OFXHEADER/i.test(txt) ? lerOFX(txt, tipo) : lerCSV(txt, tipo, nomesPortadores());
-      }
+      const lido = await lerArquivo(file, tipo, ref); ref = lido.ref;
+      let itens = lido.itens; const {totalLido, texto} = lido;
       if (!itens.length) { err.style.color = ''; err.innerHTML = 'Não encontrei lançamentos neste arquivo. Se for PDF escaneado (imagem), use o XLSX, OFX ou CSV do banco. <a href="#" id="vtx">Ver texto extraído</a>'; const v = el.querySelector('#vtx'); if (v) v.onclick = ev => { ev.preventDefault(); modal(`<h3>Texto extraído</h3><div class="filete"></div><div class="pre">${esc(texto.slice(0, 15000)) || '(nenhum texto — provavelmente é imagem)'}</div><div class="acts"><button class="btn" id="fx">Fechar</button></div>`, {lg: true}).querySelector('#fx').onclick = fecharModal; }; return; }
-      if (mesArquivo) ref = mesArquivo; // o mês escrito na própria fatura vale mais que o campo
-      itens.forEach(i => i.desc = mascarar(i.desc)); texto = mascarar(texto);
-      const existentes = new Set(S.lancamentos.filter(l => l.conta === contaId).map(l => chaveDup(contaId, l)));
-      // (lançamentos que vieram do banco também contam como existentes)
-      const fitids = new Set(S.lancamentos.filter(l => l.fitid).map(l => l.fitid));
-      const vistos = new Set();
-      itens = itens.map(i => {
-        const mesRef = tipo === 'fatura' ? ref : i.data.slice(0, 7);
-        const k = chaveDup(contaId, i); let dup = existentes.has(k) || (i.fitid && fitids.has(i.fitid));
-        const repetidoNoArquivo = vistos.has(k); vistos.add(k);
-        let catId = aplicarRegras(i.desc);
-        // possível duplicata de conta fixa já marcada como paga manualmente
-        let dupFixa = !dup && S.lancamentos.some(l => l.origem === 'fixa' && l.mesRef === mesRef && Math.abs(Math.abs(l.valor) - Math.abs(i.valor)) < 0.01);
-        catId = categoriaInterna(i.desc) || catId;
-        // quem paga: a seção do cartão adicional vale mais que a regra do estabelecimento
-        const doAdicional = i.secao && i.secao !== 'eu' ? i.secao : '';
-        const resp = doAdicional || regraQuem(i.desc) || (cat(catId).tipo === 'neutro' ? 'eu' : '');
-        return {...i, id: uid(), mesRef, cat: catId, resp, doAdicional: !!doAdicional, sel: !dup && !dupFixa, dup, dupFixa, repetidoNoArquivo};
-      });
+      itens = preparar(itens, contaId, tipo, ref, jaImportados(contaId, tipo));
       IMP = {itens, contaId, tipo, ref, totalLido, arquivo: file.name, texto};
       render();
     } catch (e) {
@@ -1225,7 +1324,7 @@ function vRevisao(el) {
     const falta = I.itens.filter(perguntar).length;
     if (falta && !confirm(`${falta} compra(s) sem definir quem paga. Importar assim mesmo? Elas ficam pendentes na tela Reembolsos.`)) return;
     for (const [termo, quem] of Object.entries(I.regrasQuem || {})) guardarRegraQuem(termo, quem);
-    for (const i of sel) S.lancamentos.push({id: uid(), data: i.data, mesRef: i.mesRef, desc: i.desc, valor: Math.round(i.valor * 100) / 100, cat: i.cat, conta: I.contaId, parcela: i.parcela, origem: 'importado', fitid: i.fitid || undefined, resp: i.resp || '', autor: USER.nome});
+    for (const i of sel) S.lancamentos.push(lancamentoDe(i, I.contaId));
     // regras aprendidas na revisão
     let nr = 0; for (const [termo, cid] of Object.entries(I.regrasPend || {})) if (termo.length >= 3 && !S.regras.some(r => norm(r.termo) === termo)) { S.regras.push({id: uid(), termo, cat: cid}); nr++; }
     salvar(true); const n = sel.length, ref = sel[0].mesRef; IMP = null; ui.mes = ref; ui.view = 'lancamentos'; ui.filtro = {conta: I.contaId};
@@ -1276,14 +1375,16 @@ function ligarQuem(el) {
     salvar(); if (n) toast(`${n} compra(s) do mesmo estabelecimento também marcada(s)`); render();
   });
 }
+// pago = baixado aqui, ou de mês já acertado antes de usar o app
+const pago = l => !!l.reemb || (!!cfgReemb().quitadoAte && l.mesRef <= cfgReemb().quitadoAte);
 const somaGasto = ls => Math.round(ls.reduce((s, l) => s - l.valor, 0) * 100) / 100;
 function resumoReembolso(m) {
   const doMes = S.lancamentos.filter(l => l.mesRef === m && cat(l.cat).tipo !== 'neutro').sort((a, b) => a.data.localeCompare(b.data));
   const cartao = doMes.filter(l => conta(l.conta)?.tipo === 'cartao');
   return {
     pessoas: pagadores().map(p => {
-      const itens = doMes.filter(l => l.resp === p.id), ant = S.lancamentos.filter(l => l.resp === p.id && l.mesRef < m && !l.reemb && cat(l.cat).tipo !== 'neutro');
-      return {...p, itens, total: somaGasto(itens), recebido: somaGasto(itens.filter(l => l.reemb)), ant, totalAnt: somaGasto(ant)};
+      const itens = doMes.filter(l => l.resp === p.id), ant = S.lancamentos.filter(l => l.resp === p.id && l.mesRef < m && !pago(l) && cat(l.cat).tipo !== 'neutro');
+      return {...p, itens, total: somaGasto(itens), recebido: somaGasto(itens.filter(pago)), ant, totalAnt: somaGasto(ant)};
     }),
     meus: somaGasto(cartao.filter(l => l.resp === 'eu')),
     semDono: cartao.filter(l => !l.resp),
@@ -1302,21 +1403,30 @@ function csvReembolso(m) {
 }
 function vReembolsos(el) {
   const m = ui.mes, r = resumoReembolso(m), c = cfgReemb();
-  const linha = l => `<tr><td><input type="checkbox" data-pago="${l.id}" ${l.reemb ? 'checked' : ''} title="Reembolsado"></td><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}${l.parcela ? ` <span class="tag">${l.parcela}</span>` : ''}<div class="small muted">${esc(conta(l.conta)?.nome || 'sem conta')}${l.reemb ? ' · reembolsado em ' + fmtData(l.reemb.em) : ''}</div></td><td>${selQuem(l.resp, `data-quem="${l.id}"`, '?')}</td><td class="r"><b>${fmtR(-l.valor)}</b></td></tr>`;
+  const porEstab = {};
+  for (const l of S.lancamentos) if (!l.resp && conta(l.conta)?.tipo === 'cartao' && cat(l.cat).tipo !== 'neutro') { const k = chaveEstab(l.desc); (porEstab[k] = porEstab[k] || {nome: k, ls: []}).ls.push(l); }
+  const novos = Object.values(porEstab).sort((a, b) => b.ls.length - a.ls.length || a.nome.localeCompare(b.nome));
+  const responder = (grupos, quem) => { for (const g of grupos) { guardarRegraQuem(g.nome, quem); g.ls.forEach(l => definirQuem(l, quem)); } salvar(); render(); };
+  const linha = l => `<tr><td><input type="checkbox" data-pago="${l.id}" ${pago(l) ? 'checked' : ''} ${pago(l) && !l.reemb ? 'disabled title="Mês já acertado"' : 'title="Reembolsado"'}></td><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}${l.parcela ? ` <span class="tag">${l.parcela}</span>` : ''}<div class="small muted">${esc(conta(l.conta)?.nome || 'sem conta')}${l.reemb ? ' · reembolsado em ' + fmtData(l.reemb.em) : ''}</div></td><td>${selQuem(l.resp, `data-quem="${l.id}"`, '?')}</td><td class="r"><b>${fmtR(-l.valor)}</b></td></tr>`;
   el.innerHTML = topo('Reembolsos', {mes: true, pessoa: false, extra: '<button class="btn" id="bcop">Copiar totais</button><button class="btn" id="bcsv">Baixar CSV</button><button class="btn pri" id="bpg">+ Quem reembolsa</button>'}) + `
   ${r.pessoas.length ? `<div class="grid g3">${r.pessoas.map(p => `<div class="card kpi"><div class="lb">A receber de ${esc(p.nome)}</div><div class="v">${fmtR(p.total - p.recebido)}</div><div class="s">total do mês ${fmtR(p.total)} · recebido ${fmtR(p.recebido)}${p.ant.length ? `<br><a href="#" data-mes="${p.ant.map(l => l.mesRef).sort()[0]}" class="neg">pendente de meses anteriores: ${fmtR(p.totalAnt)}</a>` : ''}</div></div>`).join('')}
     <div class="card kpi"><div class="lb">Cartões de ${esc(titular().nome)}</div><div class="v">${fmtR(r.meus)}</div><div class="s">fica por sua conta</div></div></div>`
     : '<div class="card"><div class="vazio">Cadastre em “+ Quem reembolsa” os nomes que devolvem dinheiro a você.</div></div>'}
-  ${r.pessoas.length && r.semDono.length ? `<div class="card" style="margin-top:16px"><h3>Sem definir quem paga (${r.semDono.length})</h3><div class="tw"><table class="t"><tbody>${r.semDono.map(l => `<tr><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}</td><td>${selQuem('', `data-quem="${l.id}"`, '? escolher')}</td><td class="r"><b>${fmtR(-l.valor)}</b></td></tr>`).join('')}</tbody></table></div></div>` : ''}
-  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.length || p.ant.length ? `<button class="btn sm pri" data-extrato="${p.id}">Gerar extrato</button> ` : ''}${p.itens.length ? `<button class="btn sm ghost" data-lista="${p.id}">Copiar para planilha</button> ` : ''}${p.itens.some(l => !l.reemb) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
+  ${r.pessoas.length && novos.length ? `<div class="card" style="margin-top:16px"><h3>Quem paga estes estabelecimentos? (${novos.length}) <span class="x"><button class="btn sm" id="brest">Todos os restantes são de ${esc(titular().nome)}</button></span></h3>
+    <div class="small muted" style="margin-bottom:8px">Todos os meses. A resposta vale para todas as compras do estabelecimento e vira regra.</div>
+    <div class="tw" style="max-height:460px"><table class="t"><tbody>${novos.map((g, k) => `<tr><td>${esc(g.nome)}</td><td class="r small muted">${g.ls.length}×</td><td class="r">${fmtR(somaGasto(g.ls))}</td><td>${selQuem('', `data-estab="${k}"`, '? escolher')}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.length || p.ant.length ? `<button class="btn sm pri" data-extrato="${p.id}">Gerar extrato</button> ` : ''}${p.itens.length ? `<button class="btn sm ghost" data-lista="${p.id}">Copiar para planilha</button> ` : ''}${p.itens.some(l => !pago(l)) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
     ${p.itens.length ? `<div class="tw"><table class="t"><thead><tr><th>Pago</th><th>Data</th><th>Compra</th><th>Quem paga</th><th class="r">Valor</th></tr></thead><tbody>${p.itens.map(linha).join('')}<tr class="tot"><td></td><td></td><td>Total</td><td></td><td class="r">${fmtR(p.total)}</td></tr></tbody></table></div>` : '<div class="vazio">Nada neste mês.</div>'}</div>`).join('')}
   <div class="grid g2" style="margin-top:16px">
     <div class="card"><h3>Regras de quem paga <span class="x"><button class="btn sm" id="bnrq">+ Nova</button></span></h3>
       <div class="small muted" style="margin-bottom:8px">Se o nome do estabelecimento contém o termo. O termo mais longo ganha, então dá para criar exceções (ex.: um seguro específico).</div>
       ${c.regras.length && r.pessoas.length ? `<div class="tw" style="max-height:420px"><table class="t"><tbody>${[...c.regras].sort((a, b) => a.termo.localeCompare(b.termo)).map(g => `<tr><td><code>${esc(g.termo)}</code></td><td class="small">${esc(optQuem().find(o => o[0] === g.quem)?.[1] || '—')}</td><td class="r"><button class="btn sm ghost" data-rq="${g.id}">Editar</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="vazio">As regras surgem conforme você responde na importação.</div>'}</div>
-    <div class="card"><h3>Quem reembolsa</h3><div class="list">${S.pessoas.slice(1).map(p => `<div class="it"><div class="grow">${esc(p.nome)}</div><span class="small muted">pessoa da família</span></div>`).join('')}${c.extras.map(p => `<div class="it"><div class="grow">${esc(p.nome)}</div><button class="btn sm ghost" data-xp="${p.id}">Editar</button></div>`).join('') || (S.pessoas.length > 1 ? '' : '<div class="vazio">Ninguém ainda.</div>')}</div></div>
+    <div class="card"><h3>Quem reembolsa</h3><div class="fld"><label>Reembolsos já acertados até</label><input class="in" type="month" id="quit" value="${esc(c.quitadoAte || '')}"></div><div class="list">${S.pessoas.slice(1).map(p => `<div class="it"><div class="grow">${esc(p.nome)}</div><span class="small muted">pessoa da família</span></div>`).join('')}${c.extras.map(p => `<div class="it"><div class="grow">${esc(p.nome)}</div><button class="btn sm ghost" data-xp="${p.id}">Editar</button></div>`).join('') || (S.pessoas.length > 1 ? '' : '<div class="vazio">Ninguém ainda.</div>')}</div></div>
   </div>`;
   ligarTopo(el); ligarQuem(el);
+  el.querySelectorAll('[data-estab]').forEach(x => x.onchange = () => x.value && responder([novos[+x.dataset.estab]], x.value));
+  const br = el.querySelector('#brest'); if (br) br.onclick = () => { if (confirm(`Marcar ${novos.length} estabelecimento(s) como de ${titular().nome}?`)) responder(novos, 'eu'); };
+  el.querySelector('#quit').onchange = e => { c.quitadoAte = e.target.value; salvar(); render(); };
   const marcar = (l, sim) => { if (sim) l.reemb = {em: hoje(), por: USER.nome}; else delete l.reemb; };
   el.querySelectorAll('[data-pago]').forEach(b => b.onchange = () => { marcar(S.lancamentos.find(l => l.id === b.dataset.pago), b.checked); salvar(); render(); });
   el.querySelectorAll('[data-extrato]').forEach(b => b.onclick = () => { ui.extrato = {quem: b.dataset.extrato, ant: false}; ui.view = 'extrato'; render(); scrollTo(0, 0); });
@@ -1325,7 +1435,7 @@ function vReembolsos(el) {
     const txt = r.pessoas.find(p => p.id === b.dataset.lista).itens.map(l => `${celula(rotuloDe(l))}\t${numCsv(-l.valor)}`).join('\n');
     navigator.clipboard.writeText(txt).then(() => toast('Lista copiada: cole na planilha'), () => toast('Não consegui copiar.'));
   });
-  el.querySelectorAll('[data-todos]').forEach(b => b.onclick = () => { r.pessoas.find(p => p.id === b.dataset.todos).itens.filter(l => !l.reemb).forEach(l => marcar(l, true)); salvar(); render(); });
+  el.querySelectorAll('[data-todos]').forEach(b => b.onclick = () => { r.pessoas.find(p => p.id === b.dataset.todos).itens.filter(l => !pago(l)).forEach(l => marcar(l, true)); salvar(); render(); });
   el.querySelectorAll('[data-mes]').forEach(a => a.onclick = e => { e.preventDefault(); ui.mes = a.dataset.mes; render(); });
   el.querySelector('#bpg').onclick = () => editarPagador();
   el.querySelectorAll('[data-xp]').forEach(b => b.onclick = () => editarPagador(c.extras.find(p => p.id === b.dataset.xp)));
@@ -1346,7 +1456,7 @@ function vExtrato(el) {
   if (!p) { ui.view = 'reembolsos'; return render(); }
   const ordem = ls => [...ls].sort((a, b) => a.data.localeCompare(b.data));
   const itens = ordem(ui.extrato.ant ? [...p.ant, ...p.itens] : p.itens);
-  const total = somaGasto(itens), recebido = somaGasto(itens.filter(l => l.reemb));
+  const total = somaGasto(itens), recebido = somaGasto(itens.filter(pago));
   const nome = l => { const r = regraDe(l.desc); return r && r.quem === l.resp && r.rotulo ? r.rotulo : ''; };
   const porTipo = {}; for (const l of itens) { const k = nome(l) || cat(l.cat).nome; (porTipo[k] = porTipo[k] || []).push(l); }
   el.innerHTML = `<div class="ctrl noprint" style="margin-bottom:14px"><button class="btn" id="xv">‹ Voltar</button><button class="btn pri" id="xp">Imprimir / salvar PDF</button>
