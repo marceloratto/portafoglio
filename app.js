@@ -927,29 +927,79 @@ function lerOFX(txt, modo) {
   }
   return out;
 }
+/* ---- XLSX (ex.: fatura Itaú): zip + XML, sem biblioteca externa ---- */
+async function abrirZip(buf) {
+  const b = new Uint8Array(buf), v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let f = b.length - 22; while (f >= 0 && v.getUint32(f, true) !== 0x06054b50) f--;
+  if (f < 0) throw new Error('planilha inválida');
+  const itens = {}; let p = v.getUint32(f + 16, true);
+  for (let i = v.getUint16(f + 10, true); i > 0; i--) {
+    const metodo = v.getUint16(p + 10, true), tam = v.getUint32(p + 20, true), nl = v.getUint16(p + 28, true), loc = v.getUint32(p + 42, true);
+    const nome = new TextDecoder().decode(b.subarray(p + 46, p + 46 + nl));
+    const ini = loc + 30 + v.getUint16(loc + 26, true) + v.getUint16(loc + 28, true);
+    itens[nome] = {metodo, dados: b.subarray(ini, ini + tam)};
+    p += 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+  }
+  return async nome => {
+    const x = itens[nome]; if (!x) return '';
+    const d = x.metodo ? await new Response(new Blob([x.dados]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer() : x.dados;
+    return new TextDecoder().decode(d).replace(/<(\/?)[a-z]+:/g, '<$1');
+  };
+}
+const textoXml = s => s.replace(/&(#x?[0-9a-f]+|amp|lt|gt|quot|apos);/gi, (m, e) => e[0] === '#' ? String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : +e.slice(1)) : {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'"}[e.toLowerCase()]);
+const textosT = x => textoXml([...x.replace(/<rPh[\s\S]*?<\/rPh>/g, '').matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map(m => m[1]).join(''));
+async function lerXLSX(buf) {
+  const ler = await abrirZip(buf);
+  const comuns = [...(await ler('xl/sharedStrings.xml')).matchAll(/<si>([\s\S]*?)<\/si>/g)].map(m => textosT(m[1]));
+  const linhas = [];
+  for (const r of (await ler('xl/worksheets/sheet1.xml')).matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g)) {
+    const linha = [];
+    for (const c of (r[1] || '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+      const ref = c[1].match(/\br="([A-Z]+)/); if (!ref || !c[2]) continue;
+      const col = [...ref[1]].reduce((n, l) => n * 26 + l.charCodeAt(0) - 64, 0) - 1;
+      const t = (c[1].match(/\bt="(\w+)"/) || [])[1], val = (c[2].match(/<v>([\s\S]*?)<\/v>/) || [])[1];
+      linha[col] = (t === 'inlineStr' ? textosT(c[2]) : val == null ? '' : t === 's' ? comuns[+val] || '' : textoXml(val)).trim();
+    }
+    linhas.push(Array.from(linha, x => x || ''));
+  }
+  return linhas;
+}
+// "Fatura Paga - Dezembro/2026" no alto da planilha -> 2026-12
+function mesDoTitulo(linhas) {
+  for (const l of linhas.slice(0, 20)) for (const c of l) {
+    const m = norm(c).match(/^FATURA\b.*?\b([A-Z]+)\s*\/\s*(\d{4})$/); if (!m) continue;
+    const i = MESES.findIndex(x => norm(x) === m[1]); if (i >= 0) return m[2] + '-' + String(i + 1).padStart(2, '0');
+  }
+  return '';
+}
 function lerCSV(txt, modo, nomes = []) {
   const linhas = txt.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
   const separar = (l, sep) => { const r = []; let cur = '', q = false; for (const ch of l) { if (ch === '"') q = !q; else if (ch === sep && !q) { r.push(cur); cur = ''; } else cur += ch; } r.push(cur); return r.map(x => x.trim()); };
   // o cabeçalho nem sempre é a 1ª linha (vários bancos põem dados da conta antes)
-  let hi = -1, sep = ',', cab = [];
-  for (let i = 0; i < Math.min(linhas.length, 30) && hi < 0; i++) {
-    for (const x of [';', '\t', ',']) {
-      const c = separar(linhas[i], x).map(norm);
-      if (c.some(v => /^(DATA|DATE)/.test(v)) && c.some(v => /VALOR|AMOUNT|QUANTIA|CREDITO|DEBITO/.test(v))) { hi = i; sep = x; cab = c; break; }
-    }
+  let sep = ',';
+  for (let i = 0; i < Math.min(linhas.length, 30); i++) {
+    const x = [';', '\t', ','].find(x => ehCabecalho(separar(linhas[i], x)));
+    if (x) { sep = x; break; }
   }
+  return lerTabela(linhas.map(l => separar(l, sep)), modo, nomes, sep === ';');
+}
+const ehCabecalho = celulas => { const c = celulas.map(norm); return c.some(v => /^(DATA|DATE)/.test(v)) && c.some(v => /VALOR|AMOUNT|QUANTIA|CREDITO|DEBITO/.test(v)); };
+function lerTabela(tabela, modo, nomes = [], virgulaDecimal = false) {
+  const hi = tabela.slice(0, 40).findIndex(ehCabecalho);
   if (hi < 0) return [];
+  const cab = tabela[hi].map(norm);
   const idx = (re, nao) => cab.findIndex(c => re.test(c) && !(nao && nao.test(c)));
   const iD = idx(/^(DATA|DATE)/);
   let iV = idx(/(VALOR|AMOUNT|QUANTIA).*R\$/);
   if (iV < 0) iV = idx(/VALOR|AMOUNT|QUANTIA/, /SALDO|US\$|DOLAR|COTACAO/);
   const iCred = idx(/^CREDITO/), iDeb = idx(/^DEBITO/), iT = idx(/DESCRI|TITLE|HISTORICO|ESTABELEC|LANCAMENTO/, /^DATA/);
-  const iP = idx(/PORTADOR|TITULAR|NOME NO CARTAO/), iParc = idx(/PARCELA/, /VALOR/);
-  const numero = vs => /,\d{1,2}\D*$/.test(vs) || (vs.includes(',') && sep === ';') ? parseBR(vs) : parseFloat(vs.replace(/[R$\s]/g, '').replace(/,/g, ''));
+  const iP = idx(/^NOME$|PORTADOR|^TITULAR$|NOME NO CARTAO/), iParc = idx(/PARCELA/, /VALOR/);
+  const numero = vs => /,\d{1,2}\D*$/.test(vs) || (vs.includes(',') && virgulaDecimal) ? parseBR(vs) : parseFloat(vs.replace(/[R$\s]/g, '').replace(/,/g, ''));
   const out = [];
-  for (const l of linhas.slice(hi + 1)) {
-    const c = separar(l, sep);
-    const d = c[iD] || ''; let data = null;
+  for (const c of tabela.slice(hi + 1)) {
+    let d = c[iD] || ''; let data = null;
+    // no XLSX a data vem como número de série do Excel
+    if (/^\d{5}(\.\d+)?$/.test(d) && +d > 30000 && +d < 80000) d = new Date(Date.UTC(1899, 11, 30) + Math.floor(+d) * 86400000).toISOString().slice(0, 10);
     if (/^\d{4}-\d{2}-\d{2}/.test(d)) data = d.slice(0, 10); else { const m = d.match(/^(\d{2})\/(\d{2})\/(\d{2,4})/); if (m) data = (m[3].length === 2 ? '20' + m[3] : m[3]) + '-' + m[2] + '-' + m[1]; }
     if (!data) continue;
     let v;
@@ -990,8 +1040,8 @@ function vImportar(el) {
       <div class="fld"><label>Cartão / conta de destino</label><select class="in" id="imconta"></select><div class="help" id="hconta"></div></div>
       <div class="fld" id="fref"><label>Mês da fatura (competência)</label><input class="in" type="month" id="imref" value="${mesAtual()}"><div class="help">É o mês em que a fatura vence. Todos os itens dela entram neste mês.</div></div>
       <h3 style="margin-top:18px">2. Arquivo</h3>
-      <div class="drop" id="drop"><b>Clique para escolher</b> ou arraste aqui<br><span class="small muted">PDF da fatura/extrato, OFX ou CSV</span></div>
-      <input type="file" id="imfile" accept=".pdf,.ofx,.qfx,.csv,.txt" class="hidden">
+      <div class="drop" id="drop"><b>Clique para escolher</b> ou arraste aqui<br><span class="small muted">PDF, XLSX, OFX ou CSV da fatura/extrato</span></div>
+      <input type="file" id="imfile" accept=".pdf,.ofx,.qfx,.csv,.txt,.xlsx" class="hidden">
       <div class="erro" id="imerr"></div>
     </div>
     <div class="card">
@@ -1025,10 +1075,10 @@ function vImportar(el) {
   async function processar(file) {
     const err = el.querySelector('#imerr'); const contaId = el.querySelector('#imconta').value;
     if (!contaId) { err.textContent = 'Cadastre e escolha o cartão/conta de destino primeiro.'; return; }
-    const ref = el.querySelector('#imref').value || mesAtual();
+    let ref = el.querySelector('#imref').value || mesAtual();
     err.textContent = 'Lendo ' + file.name + '…'; err.style.color = 'var(--cinza4)';
     try {
-      const nome = file.name.toLowerCase(); let itens = [], totalLido = null, texto = '';
+      const nome = file.name.toLowerCase(); let itens = [], totalLido = null, texto = '', mesArquivo = '';
       if (nome.endsWith('.pdf')) {
         const pags = await textoPdf(await file.arrayBuffer());
         const linhas = pags.flat(); texto = linhas.join('\n');
@@ -1037,11 +1087,16 @@ function vImportar(el) {
         if (tipo === 'extrato') { // recalcula ano com base na maior data encontrada
           const mx = itens.map(i => i.data.slice(0, 7)).sort().pop(); if (mx) { const r2 = lerLinhas(linhas, tipo, mx > mesAtual() ? mesAtual() : mx); itens = r2.itens; }
         }
+      } else if (nome.endsWith('.xlsx')) {
+        const tab = await lerXLSX(await file.arrayBuffer()); texto = tab.map(l => l.filter(Boolean).join('   ')).join('\n');
+        itens = lerTabela(tab, tipo, nomesPortadores());
+        if (tipo === 'fatura') mesArquivo = mesDoTitulo(tab);
       } else {
         const txt = await lerTexto(file); texto = txt.slice(0, 20000);
         itens = /<OFX>|OFXHEADER/i.test(txt) ? lerOFX(txt, tipo) : lerCSV(txt, tipo, nomesPortadores());
       }
-      if (!itens.length) { err.style.color = ''; err.innerHTML = 'Não encontrei lançamentos neste arquivo. Se for PDF escaneado (imagem), use o OFX/CSV do banco. <a href="#" id="vtx">Ver texto extraído</a>'; const v = el.querySelector('#vtx'); if (v) v.onclick = ev => { ev.preventDefault(); modal(`<h3>Texto extraído</h3><div class="filete"></div><div class="pre">${esc(texto.slice(0, 15000)) || '(nenhum texto — provavelmente é imagem)'}</div><div class="acts"><button class="btn" id="fx">Fechar</button></div>`, {lg: true}).querySelector('#fx').onclick = fecharModal; }; return; }
+      if (!itens.length) { err.style.color = ''; err.innerHTML = 'Não encontrei lançamentos neste arquivo. Se for PDF escaneado (imagem), use o XLSX, OFX ou CSV do banco. <a href="#" id="vtx">Ver texto extraído</a>'; const v = el.querySelector('#vtx'); if (v) v.onclick = ev => { ev.preventDefault(); modal(`<h3>Texto extraído</h3><div class="filete"></div><div class="pre">${esc(texto.slice(0, 15000)) || '(nenhum texto — provavelmente é imagem)'}</div><div class="acts"><button class="btn" id="fx">Fechar</button></div>`, {lg: true}).querySelector('#fx').onclick = fecharModal; }; return; }
+      if (mesArquivo) ref = mesArquivo; // o mês escrito na própria fatura vale mais que o campo
       itens.forEach(i => i.desc = mascarar(i.desc)); texto = mascarar(texto);
       const existentes = new Set(S.lancamentos.filter(l => l.conta === contaId).map(l => chaveDup(contaId, l)));
       // (lançamentos que vieram do banco também contam como existentes)
@@ -1052,6 +1107,7 @@ function vImportar(el) {
         const k = chaveDup(contaId, i); let dup = existentes.has(k) || (i.fitid && fitids.has(i.fitid));
         const repetidoNoArquivo = vistos.has(k); vistos.add(k);
         let catId = aplicarRegras(i.desc);
+        if (tipo === 'fatura' && /^PAGAMENTO (COM|EFETUADO|RECEBIDO)/.test(norm(i.desc))) catId = S.categorias.find(c => c.tipo === 'neutro' && /FATURA/.test(norm(c.nome)))?.id || catId;
         // possível duplicata de conta fixa já marcada como paga manualmente
         let dupFixa = !dup && S.lancamentos.some(l => l.origem === 'fixa' && l.mesRef === mesRef && Math.abs(Math.abs(l.valor) - Math.abs(i.valor)) < 0.01);
         // quem paga: a seção do cartão adicional vale mais que a regra do estabelecimento
@@ -1078,7 +1134,7 @@ function vRevisao(el) {
     <div class="card kpi"><div class="lb">Arquivo</div><div class="v" style="font-size:15px;word-break:break-all">${esc(I.arquivo)}</div><div class="s">${esc(c?.nome || '')} · ${I.tipo === 'fatura' ? 'fatura de ' + nomeMes(I.ref) : 'extrato'}</div></div>
     <div class="card kpi"><div class="lb">Itens lidos</div><div class="v">${I.itens.length}</div><div class="s"><span id="nsel"></span> selecionados · ${I.itens.filter(i => i.dup).length} já existiam</div></div>
     <div class="card kpi"><div class="lb">${I.tipo === 'fatura' ? 'Compras selecionadas' : 'Saldo do selecionado'}</div><div class="v" id="ksoma"></div><div class="s" id="kdif"></div></div>
-    <div class="card kpi"><div class="lb">Total lido no PDF</div><div class="v">${I.totalLido != null ? fmtR(I.totalLido) : '·'}</div><div class="s">${I.totalLido != null ? 'confira com a soma ao lado' : 'não identificado'}</div></div>
+    <div class="card kpi"><div class="lb">Total escrito no arquivo</div><div class="v">${I.totalLido != null ? fmtR(I.totalLido) : '·'}</div><div class="s">${I.totalLido != null ? 'confira com a soma ao lado' : 'não identificado'}</div></div>
   </div>
   ${I.tipo === 'fatura' && !pagadores().length ? '<div class="alert warn" style="margin-top:16px"><div class="tx"><b>Para separar as compras, cadastre quem reembolsa</b><span class="small muted">Cancele, abra “Reembolsos” e adicione os nomes. Depois importe de novo.</span></div></div>' : ''}
   ${semDono ? `<div class="alert warn" style="margin-top:16px"><div class="tx"><b>${semDono} compra(s) de estabelecimento novo: quem paga?</b><span class="small muted">Escolha na coluna “Quem paga”. A resposta vira regra e não será perguntada de novo.</span></div><button class="btn sm" id="bmeus">As demais são de ${esc(titular().nome)}</button></div>` : ''}
@@ -1158,15 +1214,21 @@ const optQuem = () => [['eu', titular().nome], ...pagadores().map(p => [p.id, p.
 const selQuem = (v, attr, vazio) => `<select ${attr}><option value="">${esc(vazio)}</option>${optQuem().map(([a, b]) => `<option value="${a}" ${v === a ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select>`;
 const nomesPortadores = () => [{id: 'eu', nome: titular().nome}, ...pagadores()].map(p => ({id: p.id, chave: norm(p.nome).split(' ')[0]})).filter(n => n.chave.length >= 3);
 const chaveEstab = desc => norm(desc).replace(/\b(PARC(ELA)?\.?\s*)?\d{1,2}\s?\/\s?\d{1,2}\b/g, '').replace(/\s+/g, ' ').replace(/[\s*#.-]+\d*$/, '').trim();
-function regraQuem(desc) {
+const regraDe = desc => {
   const d = chaveEstab(desc); const validos = new Set(optQuem().map(o => o[0]));
   // o termo mais longo ganha: permite uma exceção dentro de uma regra geral
-  const r = [...cfgReemb().regras].sort((a, b) => b.termo.length - a.termo.length).find(r => validos.has(r.quem) && d.includes(norm(r.termo)));
-  return r ? r.quem : '';
+  return [...cfgReemb().regras].sort((a, b) => b.termo.length - a.termo.length).find(r => validos.has(r.quem) && d.includes(norm(r.termo)));
+};
+const regraQuem = desc => regraDe(desc)?.quem || '';
+// "posto 10/11" em vez do nome comprido do extrato; parcela vira "nome 3/12"
+function rotuloDe(l) {
+  const r = regraDe(l.desc), nome = r && r.quem === l.resp && r.rotulo ? r.rotulo : chaveEstab(l.desc).toLowerCase();
+  return nome + ' ' + (l.parcela || fmtData(l.data).slice(0, 5));
 }
 function guardarRegraQuem(termo, quem) {
   if (norm(termo).length < 3) return;
-  const c = cfgReemb(); c.regras = c.regras.filter(r => norm(r.termo) !== norm(termo)); c.regras.push({id: uid(), termo: norm(termo), quem});
+  const c = cfgReemb(); const antes = c.regras.find(r => norm(r.termo) === norm(termo));
+  c.regras = c.regras.filter(r => r !== antes); c.regras.push({id: uid(), termo: norm(termo), quem, rotulo: antes?.rotulo || ''});
 }
 function definirQuem(l, quem) {
   if ((l.resp || '') === quem) return;
@@ -1215,7 +1277,7 @@ function vReembolsos(el) {
     <div class="card kpi"><div class="lb">Cartões de ${esc(titular().nome)}</div><div class="v">${fmtR(r.meus)}</div><div class="s">fica por sua conta</div></div></div>`
     : '<div class="card"><div class="vazio">Cadastre em “+ Quem reembolsa” os nomes que devolvem dinheiro a você.</div></div>'}
   ${r.pessoas.length && r.semDono.length ? `<div class="card" style="margin-top:16px"><h3>Sem definir quem paga (${r.semDono.length})</h3><div class="tw"><table class="t"><tbody>${r.semDono.map(l => `<tr><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}</td><td>${selQuem('', `data-quem="${l.id}"`, '? escolher')}</td><td class="r"><b>${fmtR(-l.valor)}</b></td></tr>`).join('')}</tbody></table></div></div>` : ''}
-  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.some(l => !l.reemb) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
+  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.length ? `<button class="btn sm ghost" data-lista="${p.id}">Copiar para planilha</button> ` : ''}${p.itens.some(l => !l.reemb) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
     ${p.itens.length ? `<div class="tw"><table class="t"><thead><tr><th>Pago</th><th>Data</th><th>Compra</th><th>Quem paga</th><th class="r">Valor</th></tr></thead><tbody>${p.itens.map(linha).join('')}<tr class="tot"><td></td><td></td><td>Total</td><td></td><td class="r">${fmtR(p.total)}</td></tr></tbody></table></div>` : '<div class="vazio">Nada neste mês.</div>'}</div>`).join('')}
   <div class="grid g2" style="margin-top:16px">
     <div class="card"><h3>Regras de quem paga <span class="x"><button class="btn sm" id="bnrq">+ Nova</button></span></h3>
@@ -1226,6 +1288,11 @@ function vReembolsos(el) {
   ligarTopo(el); ligarQuem(el);
   const marcar = (l, sim) => { if (sim) l.reemb = {em: hoje(), por: USER.nome}; else delete l.reemb; };
   el.querySelectorAll('[data-pago]').forEach(b => b.onchange = () => { marcar(S.lancamentos.find(l => l.id === b.dataset.pago), b.checked); salvar(); render(); });
+  el.querySelectorAll('[data-lista]').forEach(b => b.onclick = () => {
+    // duas colunas (descrição, valor), prontas para colar na planilha
+    const txt = r.pessoas.find(p => p.id === b.dataset.lista).itens.map(l => `${celula(rotuloDe(l))}\t${numCsv(-l.valor)}`).join('\n');
+    navigator.clipboard.writeText(txt).then(() => toast('Lista copiada: cole na planilha'), () => toast('Não consegui copiar.'));
+  });
   el.querySelectorAll('[data-todos]').forEach(b => b.onclick = () => { r.pessoas.find(p => p.id === b.dataset.todos).itens.filter(l => !l.reemb).forEach(l => marcar(l, true)); salvar(); render(); });
   el.querySelectorAll('[data-mes]').forEach(a => a.onclick = e => { e.preventDefault(); ui.mes = a.dataset.mes; render(); });
   el.querySelector('#bpg').onclick = () => editarPagador();
@@ -1255,7 +1322,8 @@ function editarRegraQuem(g) {
   formModal(novo ? 'Nova regra' : 'Editar regra', [
     {k: 'termo', label: 'Se o estabelecimento contiver', req: true, help: 'Pelo menos 3 letras.'},
     {k: 'quem', label: 'Quem paga', type: 'select', options: optQuem(), req: true},
-  ], g, v => { if (norm(v.termo).length < 3) { toast('Use pelo menos 3 letras.'); return false; } const c = cfgReemb(); if (!novo) c.regras = c.regras.filter(x => x.id !== g.id); guardarRegraQuem(v.termo, v.quem); },
+    {k: 'rotulo', label: 'Nome curto na planilha (opcional)', ph: 'Ex.: posto'},
+  ], g, v => { if (norm(v.termo).length < 3) { toast('Use pelo menos 3 letras.'); return false; } const c = cfgReemb(); if (!novo) c.regras = c.regras.filter(x => x.id !== g.id); guardarRegraQuem(v.termo, v.quem); c.regras[c.regras.length - 1].rotulo = v.rotulo.trim(); },
   {aoExcluir: novo ? null : () => { const c = cfgReemb(); c.regras = c.regras.filter(x => x.id !== g.id); }});
 }
 
