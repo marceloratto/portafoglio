@@ -1059,8 +1059,87 @@ function categoriaInterna(desc) {
   return '';
 }
 let IMP = null; // estado da importação em andamento
+/* ---- dados do cartão / da conta que o próprio arquivo traz (nunca agência nem número da conta) ---- */
+const BANCOS = [['Itaú', /\bITAU|PERSONN?ALITE/], ['Bradesco', /BRADESCO/], ['Nubank', /NUBANK|\bNU\b/], ['Banco do Brasil', /BANCO DO BRASIL/], ['Caixa', /\bCAIXA\b/], ['XP', /\bXP\b/], ['Santander', /SANTANDER/], ['Inter', /BANCO INTER/], ['C6', /\bC6\b/], ['BTG', /\bBTG\b/]];
+const serialData = v => /^\d{5}(\.\d+)?$/.test(v) && +v > 30000 && +v < 80000 ? new Date(Date.UTC(1899, 11, 30) + Math.floor(+v) * 86400000).toISOString().slice(0, 10) : '';
+function infoDoArquivo(tipo, texto, itens, tabela) {
+  const info = {}; const T = norm(texto.slice(0, 6000));
+  const b = BANCOS.find(([, re]) => re.test(T)); if (b) info.banco = b[0];
+  if (tabela) for (let i = 0; i < Math.min(tabela.length, 20); i++) {
+    for (const c of tabela[i]) { const m = c.match(/^(.{3,60}?)\s*-\s*final\s*(\d{4})$/i); if (m) { info.nome = m[1].trim(); info.final = m[2]; } }
+    const col = tabela[i].findIndex(c => norm(c) === 'VENCIMENTO'); if (col >= 0) { const d = serialData((tabela[i + 1] || [])[col] || ''); if (d) info.vencimento = +d.slice(8); }
+  }
+  else if (tipo === 'fatura') {
+    let m = texto.match(/VENCIMENTO[\s\S]{0,200}?\b(\d{2})\/\d{2}\/20\d\d/i); if (m) info.vencimento = +m[1];
+    m = texto.match(/LIMITE TOTAL\D{0,60}?(\d{1,3}(?:\.\d{3})*,\d{2})/i); if (m) info.limite = parseBR(m[1]);
+    m = texto.match(/aprovadas\s+at[ée]\s+(?:o\s+)?dia\s+(\d{2})\/\d{2}/i); if (m) info.fechamento = +m[1];
+    m = texto.match(/\(Cart[aã]o\s+(\d{4})\)/i); if (m) info.final = m[1];
+  } else {
+    const m = [...texto.matchAll(/^\s*SALDO FINAL\s+(-?)(\d{1,3}(?:\.\d{3})*,\d{2})(-?)\s*$/gim)].pop();
+    if (m) { info.saldo = parseBR(m[2]) * (m[1] || m[3] ? -1 : 1); info.saldoEm = itens.map(i => i.data).sort().pop() || ''; }
+  }
+  if (tipo === 'fatura' && !info.fechamento) { // estimativa: dia da compra mais recente
+    const ult = itens.filter(i => i.valor < 0).map(i => i.data).sort().pop();
+    if (ult) { info.fechamento = +ult.slice(8); info.fechamentoEstimado = true; }
+  }
+  return info;
+}
+// junta os dados de vários arquivos: vale o mais recente que tiver cada um
+function juntarInfo(arquivos) {
+  const info = {};
+  for (const a of [...arquivos].sort((x, y) => x.mes.localeCompare(y.mes))) for (const [k, v] of Object.entries(a.info || {})) {
+    if (k === 'fechamentoEstimado' || v === '' || v == null) continue;
+    if (k === 'fechamento') { if (a.info.fechamentoEstimado && info.fechamento && !info.fechamentoEstimado) continue; info.fechamentoEstimado = !!a.info.fechamentoEstimado; }
+    info[k] = v;
+  }
+  return info;
+}
+function acharConta(info, tipo, pasta) {
+  const lista = S.contas.filter(c => c.tipo === (tipo === 'fatura' ? 'cartao' : 'banco'));
+  const porFinal = info.final && lista.find(c => c.final === info.final); if (porFinal) return porFinal.id;
+  const alvo = norm(pasta || info.nome || '');
+  const porNome = alvo && lista.find(c => (alvo.includes(norm(c.nome)) || norm(c.nome).includes(alvo)) && !(info.final && c.final && c.final !== info.final));
+  if (porNome) return porNome.id;
+  if (tipo === 'extrato' && !pasta) { const mesmo = lista.filter(c => c.banco === info.banco); if (mesmo.length === 1) return mesmo[0].id; }
+  return '';
+}
+// o que será criado (conta nova) ou completado (conta existente), para você aceitar
+function propostaConta(info, tipo, pasta, contaId) {
+  const c = conta(contaId); const novo = {};
+  if (!c) {
+    Object.assign(novo, {nome: pasta || info.nome || (info.banco ? info.banco + (tipo === 'fatura' ? ' cartão' : ' conta corrente') : (tipo === 'fatura' ? 'Cartão importado' : 'Conta importada')), banco: info.banco || 'Outro', final: info.final || ''});
+    if (tipo === 'fatura') Object.assign(novo, {vencimento: info.vencimento || 0, fechamento: info.fechamento || 0, limite: info.limite || 0});
+  } else {
+    for (const k of ['banco', 'final']) if (!c[k] && info[k]) novo[k] = info[k];
+    for (const k of ['vencimento', 'limite']) if (info[k] && c[k] !== info[k]) novo[k] = info[k];
+    if (info.fechamento && c.fechamento !== info.fechamento && !(info.fechamentoEstimado && c.fechamento)) novo.fechamento = info.fechamento;
+  }
+  if (info.saldo != null && (!c?.saldoBanco || info.saldoEm > c.saldoBanco.em) ) novo.saldoBanco = {valor: info.saldo, em: info.saldoEm};
+  return novo;
+}
+const resumoDados = (p, estimado) => [p.banco && esc(p.banco), p.final && 'final ' + esc(p.final), p.vencimento && 'vence dia ' + p.vencimento, p.fechamento && 'fecha dia ' + p.fechamento + (estimado ? ' (estimado)' : ''), p.limite && 'limite ' + fmtR(p.limite), p.saldoBanco && 'saldo ' + fmtR(p.saldoBanco.valor) + ' em ' + fmtData(p.saldoBanco.em)].filter(Boolean).join(' · ');
+function editarProposta(prop, tipo, novo, depois) {
+  const cartao = tipo === 'fatura';
+  formModal(novo ? (cartao ? 'Cartão a criar' : 'Conta a criar') : 'Dados a atualizar', [
+    ...(novo ? [{k: 'nome', label: 'Nome', req: true}] : []),
+    {k: 'banco', label: 'Banco', type: 'select', options: [...BANCOS.map(x => [x[0], x[0]]), ['Outro', 'Outro']], vazio: '—', half: true},
+    {k: 'final', label: 'Últimos 4 dígitos (opcional)', half: true},
+    ...(cartao ? [{k: 'fechamento', label: 'Dia de fechamento', type: 'number', min: 1, max: 31, half: true}, {k: 'vencimento', label: 'Dia de vencimento', type: 'number', min: 1, max: 31, half: true}, {k: 'limite', label: 'Limite (R$)', type: 'money', half: true}] : []),
+  ], prop, v => {
+    v.final = String(v.final || '').replace(/\D/g, '').slice(-4);
+    // conta existente: campo deixado vazio significa "não mexer"
+    for (const [k, x] of Object.entries(v)) if (!novo && !x) delete prop[k]; else prop[k] = x;
+    setTimeout(depois);
+  });
+}
+function aplicarProposta(contaId, prop, tipo) {
+  let c = conta(contaId);
+  if (!c) { c = {id: uid(), tipo: tipo === 'fatura' ? 'cartao' : 'banco', dono: titular().id || 'casal'}; S.contas.push(c); }
+  Object.assign(c, prop);
+  return c.id;
+}
 async function lerArquivo(file, tipo, ref) {
-  const nome = file.name.toLowerCase(); let itens = [], totalLido = null, texto = '', mesArquivo = '';
+  const nome = file.name.toLowerCase(); let itens = [], totalLido = null, texto = '', mesArquivo = '', tabela = null;
   if (nome.endsWith('.pdf')) {
     const linhas = (await textoPdf(await file.arrayBuffer())).flat(); texto = linhas.join('\n');
     const nomes = nomesPortadores();
@@ -1070,16 +1149,17 @@ async function lerArquivo(file, tipo, ref) {
       const mx = itens.map(i => i.data.slice(0, 7)).sort().pop(); if (mx) itens = lerLinhas(linhas, tipo, mx > mesAtual() ? mesAtual() : mx).itens;
     }
   } else if (nome.endsWith('.xlsx')) {
-    const tab = await lerXLSX(await file.arrayBuffer()); texto = tab.map(l => l.filter(Boolean).join('   ')).join('\n');
+    const tab = tabela = await lerXLSX(await file.arrayBuffer()); texto = tab.map(l => l.filter(Boolean).join('   ')).join('\n');
     itens = lerTabela(tab, tipo, nomesPortadores());
     if (tipo === 'fatura') mesArquivo = mesDoTitulo(tab);
   } else {
     const txt = await lerTexto(file); texto = txt.slice(0, 20000);
     itens = /<OFX>|OFXHEADER/i.test(txt) ? lerOFX(txt, tipo) : lerCSV(txt, tipo, nomesPortadores());
   }
+  const info = infoDoArquivo(tipo, texto, itens, tabela);
   itens.forEach(i => i.desc = mascarar(i.desc));
   // o mês escrito na própria fatura vale mais que o campo da tela
-  return {itens, totalLido, texto: mascarar(texto), mesArquivo, ref: mesArquivo || ref};
+  return {itens, totalLido, texto: mascarar(texto), mesArquivo, ref: mesArquivo || ref, info};
 }
 // na fatura o mês entra na chave: cobranças iguais de meses diferentes não são repetição
 const chaveImp = (contaId, l, tipo) => chaveDup(contaId, l) + (tipo === 'fatura' ? '|' + l.mesRef : '');
@@ -1127,15 +1207,14 @@ async function lerPasta(arquivos, progresso) {
       if (final(f) && final(f) !== comum) a.erro = 'parece ser de outro cartão (final diferente): ignorado';
       else try {
         const r = await lerArquivo(f, tipo, '');
-        a.itens = r.itens; a.totalLido = r.totalLido; a.mes = tipo === 'fatura' ? r.mesArquivo : (r.itens.map(i => i.data.slice(0, 7)).sort().pop() || '');
+        a.itens = r.itens; a.totalLido = r.totalLido; a.info = r.info; a.mes = tipo === 'fatura' ? r.mesArquivo : (r.itens.map(i => i.data.slice(0, 7)).sort().pop() || '');
         if (!r.itens.length) a.erro = 'nenhum lançamento encontrado';
         else if (tipo === 'fatura' && !r.mesArquivo) { a.erro = 'não achei o mês da fatura: importe este sozinho'; a.itens = []; }
       } catch (e) { a.erro = 'não consegui ler: ' + (e.message || e); }
       g.arquivos.push(a);
     }
-    // conta já cadastrada com nome parecido
-    const alvo = norm(pasta), t = tipo === 'fatura' ? 'cartao' : 'banco';
-    g.conta = S.contas.find(c => c.tipo === t && (alvo.includes(norm(c.nome)) || norm(c.nome).includes(alvo)))?.id || '';
+    g.info = juntarInfo(g.arquivos.filter(a => a.itens.length));
+    g.conta = acharConta(g.info, tipo, pasta); g.prop = propostaConta(g.info, tipo, pasta, g.conta);
     lote.push(g);
   }
   return {lote, ignorados};
@@ -1144,8 +1223,8 @@ function gravarLote(lote) {
   let n = 0, rep = 0;
   for (const g of lote) {
     if (g.conta === '-') continue;
-    let contaId = g.conta;
-    if (!contaId) { contaId = uid(); S.contas.push({id: contaId, tipo: g.tipo === 'fatura' ? 'cartao' : 'banco', nome: g.pasta, dono: titular().id || 'casal'}); }
+    if (!g.arquivos.some(a => a.itens.length)) continue;
+    const contaId = aplicarProposta(g.conta, g.prop, g.tipo);
     for (const a of g.arquivos) {
       // recalculado a cada arquivo: o anterior já entrou
       for (const i of preparar(a.itens, contaId, g.tipo, a.mes, jaImportados(contaId, g.tipo))) {
@@ -1160,16 +1239,18 @@ function vLote(el) {
   const {lote, ignorados} = IMP; const erros = lote.flatMap(g => g.arquivos.filter(a => a.erro).map(a => `${g.pasta}/${a.nome}: ${a.erro}`));
   el.innerHTML = topo('Revisar a pasta', {pessoa: false, extra: '<button class="btn" id="bcanc">Cancelar</button><button class="btn red" id="bimp">Importar tudo</button>'}) + `
   ${erros.length ? `<div class="alert warn"><div class="tx"><b>${erros.length} arquivo(s) com aviso</b>${erros.map(e => `<span class="small">${esc(e)}</span><br>`).join('')}</div></div>` : ''}
-  <div class="card" style="margin-top:16px"><div class="tw"><table class="t"><thead><tr><th>Pasta</th><th>Tipo</th><th>Gravar em</th><th class="r">Arquivos</th><th>Meses</th><th class="r">Lançamentos</th><th>Conferência com o total</th></tr></thead><tbody>
+  <div class="card" style="margin-top:16px"><div class="tw"><table class="t"><thead><tr><th>Pasta</th><th>Tipo</th><th>Gravar em</th><th>Dados lidos (criar ou atualizar)</th><th class="r">Arquivos</th><th>Meses</th><th class="r">Lançamentos</th><th>Conferência com o total</th></tr></thead><tbody>
   ${lote.map((g, k) => { const bons = g.arquivos.filter(a => a.itens.length), meses = bons.map(a => a.mes).filter(Boolean).sort(); const com = bons.filter(a => a.totalLido != null);
     const batem = com.filter(a => Math.abs(-a.itens.filter(i => !/PAGAMENTO (COM|EFETUADO|RECEBIDO|PELO)|PELO PAGAMENTO/.test(norm(i.desc))).reduce((s, i) => s + i.valor, 0) - a.totalLido) < 0.05).length;
     const contas = optContas(g.tipo === 'fatura' ? 'cartao' : 'banco');
     return `<tr><td><b>${esc(g.pasta)}</b></td><td class="small">${g.tipo === 'fatura' ? 'cartão' : 'extrato'}</td><td><select data-g="${k}"><option value="">criar “${esc(g.pasta)}”</option>${contas.map(([a, b]) => `<option value="${a}" ${g.conta === a ? 'selected' : ''}>${esc(b)}</option>`).join('')}<option value="-" ${g.conta === '-' ? 'selected' : ''}>não importar</option></select></td>
+      <td class="small">${g.conta === '-' ? '·' : (resumoDados(g.prop, g.info.fechamentoEstimado) || 'nada a mudar') + ` <button class="btn sm ghost" data-gp="${k}">Ajustar</button>`}</td>
       <td class="r">${bons.length} de ${g.arquivos.length}</td><td class="small">${meses.length ? nomeMesCurto(meses[0]) + ' a ' + nomeMesCurto(meses[meses.length - 1]) : '·'}</td><td class="r">${bons.reduce((s, a) => s + a.itens.length, 0)}</td><td class="small">${com.length ? batem + ' de ' + com.length + ' batem' : 'o arquivo não traz total'}</td></tr>`; }).join('')}
   </tbody></table></div>
   <div class="fld" style="margin-top:14px;max-width:420px"><label>Reembolsos já acertados até (mês)</label><input class="in" type="month" id="quit" value="${esc(cfgReemb().quitadoAte || '')}"><div class="help">O que for até este mês não aparece como pendente. Deixe vazio se nada foi acertado.</div></div>
   ${ignorados.length ? `<div class="small muted">Fora da importação: ${ignorados.map(esc).join(', ')}</div>` : ''}</div>`;
-  el.querySelectorAll('[data-g]').forEach(x => x.onchange = () => lote[+x.dataset.g].conta = x.value);
+  el.querySelectorAll('[data-g]').forEach(x => x.onchange = () => { const g = lote[+x.dataset.g]; g.conta = x.value; g.prop = x.value === '-' ? {} : propostaConta(g.info, g.tipo, g.pasta, x.value); render(); });
+  el.querySelectorAll('[data-gp]').forEach(x => x.onclick = () => { const g = lote[+x.dataset.gp]; editarProposta(g.prop, g.tipo, !g.conta, render); });
   el.querySelector('#bcanc').onclick = () => { IMP = null; render(); };
   el.querySelector('#bimp').onclick = () => {
     cfgReemb().quitadoAte = el.querySelector('#quit').value;
@@ -1212,8 +1293,8 @@ function vImportar(el) {
   const atual = () => {
     el.querySelectorAll('#segtipo button').forEach(b => b.classList.toggle('on', b.dataset.t === tipo));
     const opts = tipo === 'fatura' ? cartoes : bancos;
-    el.querySelector('#imconta').innerHTML = opts.map(([a, b]) => `<option value="${a}">${esc(b)}</option>`).join('');
-    el.querySelector('#hconta').innerHTML = opts.length ? '' : `Nenhum ${tipo === 'fatura' ? 'cartão' : 'conta bancária'} cadastrado. <a href="#" id="lnkc">Cadastrar agora</a>`;
+    el.querySelector('#imconta').innerHTML = '<option value="auto">automático: reconhecer pelo arquivo (cria se não existir)</option>' + opts.map(([a, b]) => `<option value="${a}">${esc(b)}</option>`).join('');
+    el.querySelector('#hconta').innerHTML = `Se preferir, <a href="#" id="lnkc">cadastre à mão</a>.`;
     const lk = el.querySelector('#lnkc'); if (lk) lk.onclick = e => { e.preventDefault(); editarConta(null, tipo === 'fatura' ? 'cartao' : 'banco', () => { ui.view = 'importar'; }); };
     el.querySelector('#fref').classList.toggle('hidden', tipo !== 'fatura');
   };
@@ -1236,16 +1317,17 @@ function vImportar(el) {
     IMP = r; render();
   };
   async function processar(file) {
-    const err = el.querySelector('#imerr'); const contaId = el.querySelector('#imconta').value;
-    if (!contaId) { err.textContent = 'Cadastre e escolha o cartão/conta de destino primeiro.'; return; }
+    const err = el.querySelector('#imerr'); let contaId = el.querySelector('#imconta').value;
     let ref = el.querySelector('#imref').value || mesAtual();
     err.textContent = 'Lendo ' + file.name + '…'; err.style.color = 'var(--cinza4)';
     try {
       const lido = await lerArquivo(file, tipo, ref); ref = lido.ref;
       let itens = lido.itens; const {totalLido, texto} = lido;
       if (!itens.length) { err.style.color = ''; err.innerHTML = 'Não encontrei lançamentos neste arquivo. Se for PDF escaneado (imagem), use o XLSX, OFX ou CSV do banco. <a href="#" id="vtx">Ver texto extraído</a>'; const v = el.querySelector('#vtx'); if (v) v.onclick = ev => { ev.preventDefault(); modal(`<h3>Texto extraído</h3><div class="filete"></div><div class="pre">${esc(texto.slice(0, 15000)) || '(nenhum texto — provavelmente é imagem)'}</div><div class="acts"><button class="btn" id="fx">Fechar</button></div>`, {lg: true}).querySelector('#fx').onclick = fecharModal; }; return; }
-      itens = preparar(itens, contaId, tipo, ref, jaImportados(contaId, tipo));
-      IMP = {itens, contaId, tipo, ref, totalLido, arquivo: file.name, texto};
+      if (contaId === 'auto') contaId = acharConta(lido.info, tipo, '');
+      const prop = propostaConta(lido.info, tipo, '', contaId);
+      itens = preparar(itens, contaId || '__nova', tipo, ref, jaImportados(contaId || '__nova', tipo));
+      IMP = {itens, contaId, tipo, ref, totalLido, arquivo: file.name, texto, prop, estimado: lido.info.fechamentoEstimado};
       render();
     } catch (e) {
       err.style.color = ''; err.textContent = e && /password|senha/i.test(e.message || e.name) ? 'PDF protegido: senha não informada.' : 'Erro ao ler: ' + (e.message || e);
@@ -1261,11 +1343,12 @@ function vRevisao(el) {
   const semDono = I.itens.filter(perguntar).length;
   el.innerHTML = topo('Revisar importação', {pessoa: false, extra: '<button class="btn" id="bcanc">Cancelar</button><button class="btn red" id="bimp">Importar selecionados</button>'}) + `
   <div class="grid g4">
-    <div class="card kpi"><div class="lb">Arquivo</div><div class="v" style="font-size:15px;word-break:break-all">${esc(I.arquivo)}</div><div class="s">${esc(c?.nome || '')} · ${I.tipo === 'fatura' ? 'fatura de ' + nomeMes(I.ref) : 'extrato'}</div></div>
+    <div class="card kpi"><div class="lb">Arquivo</div><div class="v" style="font-size:15px;word-break:break-all">${esc(I.arquivo)}</div><div class="s">${esc(c?.nome || I.prop.nome || '')} · ${I.tipo === 'fatura' ? 'fatura de ' + nomeMes(I.ref) : 'extrato'}</div></div>
     <div class="card kpi"><div class="lb">Itens lidos</div><div class="v">${I.itens.length}</div><div class="s"><span id="nsel"></span> selecionados · ${I.itens.filter(i => i.dup).length} já existiam</div></div>
     <div class="card kpi"><div class="lb">${I.tipo === 'fatura' ? 'Compras selecionadas' : 'Saldo do selecionado'}</div><div class="v" id="ksoma"></div><div class="s" id="kdif"></div></div>
     <div class="card kpi"><div class="lb">Total escrito no arquivo</div><div class="v">${I.totalLido != null ? fmtR(I.totalLido) : '·'}</div><div class="s">${I.totalLido != null ? 'confira com a soma ao lado' : 'não identificado'}</div></div>
   </div>
+  ${!c || Object.keys(I.prop).length ? `<div class="alert" style="margin-top:16px"><div class="tx"><b>${c ? 'Atualizar os dados de ' + esc(c.nome) : (I.tipo === 'fatura' ? 'Criar o cartão “' : 'Criar a conta “') + esc(I.prop.nome) + '”'}</b><span class="small muted">${resumoDados(I.prop, I.estimado)} · vale ao clicar em Importar</span></div><button class="btn sm" id="bprop">Ajustar</button>${c ? '<button class="btn sm ghost" id="bnaop">Não atualizar</button>' : ''}</div>` : ''}
   ${I.tipo === 'fatura' && !pagadores().length ? '<div class="alert warn" style="margin-top:16px"><div class="tx"><b>Para separar as compras, cadastre quem reembolsa</b><span class="small muted">Cancele, abra “Reembolsos” e adicione os nomes. Depois importe de novo.</span></div></div>' : ''}
   ${semDono ? `<div class="alert warn" style="margin-top:16px"><div class="tx"><b>${semDono} compra(s) de estabelecimento novo: quem paga?</b><span class="small muted">Escolha na coluna “Quem paga”. A resposta vira regra e não será perguntada de novo.</span></div><button class="btn sm" id="bmeus">As demais são de ${esc(titular().nome)}</button></div>` : ''}
   <div class="card" style="margin-top:16px">
@@ -1313,6 +1396,8 @@ function vRevisao(el) {
     };
     tr.querySelector('[data-sinal]').onclick = e => { it.valor = -it.valor; it.incerto = false; render(); };
   });
+  const bpr = el.querySelector('#bprop'); if (bpr) bpr.onclick = () => editarProposta(I.prop, I.tipo, !c, render);
+  const bnp = el.querySelector('#bnaop'); if (bnp) bnp.onclick = () => { I.prop = {}; render(); };
   const bm = el.querySelector('#bmeus');
   if (bm) bm.onclick = () => { I.regrasQuem = I.regrasQuem || {}; I.itens.filter(perguntar).forEach(i => { i.resp = 'eu'; I.regrasQuem[chaveEstab(i.desc)] = 'eu'; }); render(); };
   el.querySelector('#ball').onclick = () => { I.itens.forEach(i => i.sel = true); render(); };
@@ -1324,10 +1409,11 @@ function vRevisao(el) {
     const falta = I.itens.filter(perguntar).length;
     if (falta && !confirm(`${falta} compra(s) sem definir quem paga. Importar assim mesmo? Elas ficam pendentes na tela Reembolsos.`)) return;
     for (const [termo, quem] of Object.entries(I.regrasQuem || {})) guardarRegraQuem(termo, quem);
-    for (const i of sel) S.lancamentos.push(lancamentoDe(i, I.contaId));
+    const destino = aplicarProposta(I.contaId, I.prop, I.tipo);
+    for (const i of sel) S.lancamentos.push(lancamentoDe(i, destino));
     // regras aprendidas na revisão
     let nr = 0; for (const [termo, cid] of Object.entries(I.regrasPend || {})) if (termo.length >= 3 && !S.regras.some(r => norm(r.termo) === termo)) { S.regras.push({id: uid(), termo, cat: cid}); nr++; }
-    salvar(true); const n = sel.length, ref = sel[0].mesRef; IMP = null; ui.mes = ref; ui.view = 'lancamentos'; ui.filtro = {conta: I.contaId};
+    salvar(true); const n = sel.length, ref = sel[0].mesRef;  IMP = null; ui.mes = ref; ui.view = 'lancamentos'; ui.filtro = {conta: destino};
     toast(`${n} lançamento(s) importado(s)` + (nr ? ` · ${nr} regra(s) de categoria criada(s)` : '')); render();
   };
 }
@@ -1612,14 +1698,14 @@ function vContas(el) {
   const m = ui.mes; const cs = S.contas.filter(c => passaPessoa(c.dono));
   const card = c => {
     const ls = S.lancamentos.filter(l => l.conta === c.id && l.mesRef === m);
-    const tot = -ls.filter(l => cat(l.cat).tipo !== 'neutro').reduce((s, l) => s + l.valor, 0);
+    const tot = -ls.filter(l => cat(l.cat).tipo !== 'neutro').reduce((s, l) => s + l.valor, 0) || 0;
     const prog = S.milhas.find(p => p.id === c.programa);
     return `<div class="card"><h3>${c.tipo === 'cartao' ? '▭' : '⌂'} ${esc(c.nome)}${c.privado ? ' 🔒' : ''} <span class="x"><button class="btn sm ghost" data-ed="${c.id}">Editar</button></span></h3>
       <div class="small muted">${esc(c.banco || '')}${c.final ? ' · final ' + esc(c.final) : ''}${S.pessoas.length > 1 ? ' · ' + esc(nomePessoa(c.dono)) : ''}</div>
       ${c.tipo === 'cartao' ? `<div class="kpi" style="margin-top:10px"><div class="lb">Fatura de ${nomeMes(m)}</div><div class="v">${fmtR(tot)}</div><div class="s">fecha dia ${c.fechamento || '·'} · vence dia ${c.vencimento || '·'} · ${ls.length} itens</div></div>
         ${c.limite ? `<div class="bar" style="margin-top:8px"><i class="${tot / c.limite > 0.8 ? 'red' : ''}" style="width:${Math.min(100, tot / c.limite * 100)}%"></i></div><div class="small muted">${fmtPct(tot / c.limite)} do limite de ${fmtR(c.limite)}</div>` : ''}
         ${prog ? `<div class="small" style="margin-top:6px">Acumula em <b>${esc(prog.programa)}</b>${c.ptsDolar ? ` · ${c.ptsDolar} pts/US$` : ''}</div>` : ''}`
-      : `<div class="kpi" style="margin-top:10px"><div class="lb">Movimento em ${nomeMes(m)}</div><div class="v">${fmtR(ls.reduce((s, l) => s + l.valor, 0))}</div><div class="s">${ls.length} lançamentos</div></div>`}
+      : `<div class="kpi" style="margin-top:10px"><div class="lb">Movimento em ${nomeMes(m)}</div><div class="v">${fmtR(ls.reduce((s, l) => s + l.valor, 0))}</div><div class="s">${ls.length} lançamentos${c.saldoBanco ? ` · saldo ${fmtR(c.saldoBanco.valor)} em ${fmtData(c.saldoBanco.em)}` : ''}</div></div>`}
       <div style="margin-top:10px"><button class="btn sm" data-ver="${c.id}">Ver lançamentos</button></div></div>`;
   };
   el.innerHTML = topo('Cartões e contas', {mes: true, extra: '<button class="btn" id="bnb">+ Conta bancária</button><button class="btn pri" id="bnc">+ Cartão</button>'}) +
