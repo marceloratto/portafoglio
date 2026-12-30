@@ -864,7 +864,7 @@ function agruparLinhas(itens, largura) {
 }
 const RE_VAL = '(-\\s?)?(?:R\\$\\s?)?(-\\s?)?(\\d{1,3}(?:\\.\\d{3})*,\\d{2})(\\s?[-DC](?![A-Za-z]))?';
 const RE_DATA = '(\\d{2}\\/\\d{2}(?:\\/\\d{2,4})?|\\d{2}\\s?(?:JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)[A-Z]*\\.?)';
-const IGNORAR = /(SALDO ANTERIOR|SALDO DO DIA|SALDO FINAL|SALDO DISPON|SALDO EM C|TOTAL DA FATURA|TOTAL DESTA FATURA|TOTAL DE |TOTAL GERAL|SUBTOTAL|LIMITE |PAGAMENTO MINIMO|PAGAMENTO MÍNIMO|VALOR MINIMO|VENCIMENTO|^TOTAL\b|^SALDO\b|SALDO\s*$|S A L D O|LANCAMENTOS NO CARTAO|ENCARGOS PARA O PROXIMO|PROXIMA FATURA|CET\b|TAXA DE JUROS|JUROS DO ROTATIVO|EQUIVALENTE)/i;
+const IGNORAR = /(SALDO ANTERIOR|SALDO DO DIA|SALDO FINAL|SALDO DISPON|SALDO EM C|TOTAL DA FATURA|TOTAL DESTA FATURA|TOTAL DE |TOTAL GERAL|SUBTOTAL|LIMITE |^PAGAMENTO M[IÍ]NIMO|VALOR MINIMO|VENCIMENTO|^TOTAL\b|^SALDO\b|SALDO\s*$|S A L D O|LANCAMENTOS NO CARTAO|ENCARGOS PARA O PROXIMO|PROXIMA FATURA|CET\b|TAXA DE JUROS|JUROS DO ROTATIVO|EQUIVALENTE)/i;
 const SAIDA_KW = /(PIX ENVIADO|PIX TRANSF|PIX - ENV|TRANSF ENVIADA|TED ENVIADA|DOC ENVIADO|PAGTO|PAGAMENTO|PAG\b|COMPRA|SAQUE|DEBITO|DÉBITO|TARIFA|IOF|BOLETO|APLICACAO|APLIC\b|CARTAO|ENVIADO)/i;
 const ENTRADA_KW = /(PIX RECEBIDO|PIX - REC|RECEBID|TED RECEBIDA|TRANSF RECEBIDA|CREDITO|CRÉDITO|SALARIO|SALÁRIO|DEPOSITO|DEPÓSITO|RESGATE|RENDIMENTO|ESTORNO|DEVOLUCAO|REEMBOLSO|PROVENTO|DIVIDENDO)/i;
 function dataPara(dStr, refMes, modo) {
@@ -898,13 +898,16 @@ function lerLinhas(linhas, modo, refMes, nomes = []) {
   for (const linha of linhas) {
     const L = linha.replace(/[−–]/g, '-').replace(/ /g, ' ');
     const tm = L.match(/TOTAL (?:DA |DESTA )?FATURA[^\d]*?(\d{1,3}(?:\.\d{3})*,\d{2})/i) || L.match(/VALOR TOTAL[^\d]*?(\d{1,3}(?:\.\d{3})*,\d{2})/i);
-    if (tm && totalLido == null) totalLido = parseBR(tm[1]);
+    if (tm && totalLido == null && !/ANTERIOR/i.test(tm[0])) totalLido = parseBR(tm[1]);
+    if (modo === 'extrato' && out.length && /^\s*SALDO FINAL\b|TOTALIZADOR DE APLICA/i.test(L)) break;
+    // fatura com D/C: o sinal está no último valor da linha (antes dele pode vir o valor em dólar)
+    const dc = modo === 'fatura' ? (L.match(/\d,\d{2}\s?([DC])\s*$/) || [])[1] : '';
     let achou = false; re.lastIndex = 0; let m;
     while ((m = re.exec(L))) {
       const data = dataPara(m[1], refMes, modo); if (!data) continue;
       const desc = m[2].replace(/\s{2,}/g, ' ').trim();
       if (IGNORAR.test(desc) || desc.length < 2) { ultimaData = data; achou = true; continue; }
-      out.push({...montarItem(data, desc, m[3], m[4], m[5], m[6], modo), secao}); ultimaData = data; achou = true;
+      out.push({...montarItem(data, desc, m[3], m[4], m[5], m[6] || dc, modo), secao}); ultimaData = data; achou = true;
     }
     if (!achou && modo === 'fatura') secao = secaoDe(L, nomes) || secao;
     // fatura (ex.: Caixa): anuidade e tarifas vêm sem data, mas com D ou C no valor
@@ -929,7 +932,7 @@ function montarItem(data, desc, n1, n2, num, suf, modo, semData) {
   else if (modo === 'fatura') valor = negTxt || /ESTORNO|PAGAMENTO|CREDITO|CRÉDITO|DEVOLU/i.test(desc) ? v : -v;
   else { if (negTxt) valor = -v; else if (cred) valor = v; else if (ENTRADA_KW.test(desc)) valor = v; else if (SAIDA_KW.test(desc)) valor = -v; else valor = -v; }
   const pm = desc.match(/(?:PARC(?:ELA)?\.?\s*)?\b(\d{1,2})\s?\/\s?(\d{1,2})\b(?!\/)/i) || (modo === 'fatura' && desc.match(/\b(\d{2}) DE (\d{2})\b/));
-  let parcela = ''; if (pm && +pm[1] >= 1 && +pm[2] >= 2 && +pm[2] <= 48 && +pm[1] <= +pm[2]) parcela = (+pm[1]) + '/' + (+pm[2]);
+  let parcela = ''; if (modo === 'fatura' && pm && +pm[1] >= 1 && +pm[2] >= 2 && +pm[2] <= 48 && +pm[1] <= +pm[2]) parcela = (+pm[1]) + '/' + (+pm[2]);
   return {data, desc, valor, parcela, incerto: modo === 'extrato' && !negTxt && !cred, semData: !!semData, menos: /-/.test(suf || ''), letra: /[DC]/i.test(suf || '')};
 }
 function lerOFX(txt, modo) {
@@ -941,7 +944,7 @@ function lerOFX(txt, modo) {
     const data = d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8);
     let valor = parseFloat(tag(b, 'TRNAMT').replace(',', '.')) || 0;
     const desc = (tag(b, 'MEMO') || tag(b, 'NAME') || tag(b, 'TRNTYPE')).replace(/\s{2,}/g, ' ');
-    const pm = desc.match(/\b(\d{1,2})\/(\d{1,2})\b/); let parcela = ''; if (pm && +pm[2] >= 2 && +pm[1] <= +pm[2] && +pm[2] <= 48) parcela = (+pm[1]) + '/' + (+pm[2]);
+    const pm = desc.match(/\b(\d{1,2})\/(\d{1,2})\b/); let parcela = ''; if (modo === 'fatura' && pm && +pm[2] >= 2 && +pm[1] <= +pm[2] && +pm[2] <= 48) parcela = (+pm[1]) + '/' + (+pm[2]);
     out.push({data, desc, valor, parcela, fitid: tag(b, 'FITID')});
   }
   return out;
@@ -1027,7 +1030,7 @@ function lerTabela(tabela, modo, nomes = [], virgulaDecimal = false) {
     if (isNaN(v)) continue;
     const desc = (iT >= 0 ? c[iT] : c.filter((x, i) => i !== iD && i !== iV).sort((a, b) => b.length - a.length)[0]) || '';
     if (/^(SALDO|TOTAL)\b/.test(norm(desc))) continue;
-    const pm = ((iParc >= 0 && c[iParc] || '').replace(/\s*de\s*/i, '/') + ' ' + desc).match(/\b(\d{1,2})\/(\d{1,2})\b/); let parcela = ''; if (pm && +pm[2] >= 2 && +pm[1] <= +pm[2] && +pm[2] <= 48) parcela = (+pm[1]) + '/' + (+pm[2]);
+    const pm = ((iParc >= 0 && c[iParc] || '').replace(/\s*de\s*/i, '/') + ' ' + desc).match(/\b(\d{1,2})\/(\d{1,2})\b/); let parcela = ''; if (modo === 'fatura' && pm && +pm[2] >= 2 && +pm[1] <= +pm[2] && +pm[2] <= 48) parcela = (+pm[1]) + '/' + (+pm[2]);
     out.push({data, desc, valor: v, parcela, secao: iP >= 0 ? secaoDe(c[iP] || '', nomes) : null});
   }
   // cartão: cada banco usa um sinal; a maioria das linhas são compras, que aqui são negativas
