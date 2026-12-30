@@ -884,6 +884,13 @@ function secaoDe(linha, nomes) {
   const palavras = l.split(/[^A-Z0-9]+/);
   return nomes.find(n => palavras.includes(n.chave))?.id || null;
 }
+// mês escrito no próprio PDF: "nov 2026" no extrato, data de vencimento no alto da fatura
+function mesDoPdf(linhas, modo) {
+  const topo = linhas.slice(0, 12).join('\n').toUpperCase();
+  if (modo === 'extrato') { const m = topo.match(/\b(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)\s+(20\d\d)\b/); return m ? m[2] + '-' + String(MESES_AB.indexOf(m[1]) + 1).padStart(2, '0') : ''; }
+  const v = /VENCIMENTO/.test(topo) && topo.match(/\b\d{2}\/(\d{2})\/(20\d\d)\b/);
+  return v && +v[1] >= 1 && +v[1] <= 12 ? v[2] + '-' + v[1] : '';
+}
 function lerLinhas(linhas, modo, refMes, nomes = []) {
   const re = new RegExp((modo === 'extrato' ? '^\\s*' : '') + RE_DATA + '\\s+(.+?)\\s+' + RE_VAL + '(?=\\s|$)', 'gi');
   const reSemData = new RegExp('^\\s*([A-Za-zÀ-ú*].+?)\\s+' + RE_VAL + '(?=\\s|$)', 'i');
@@ -1103,8 +1110,9 @@ function vImportar(el) {
         const pags = await textoPdf(await file.arrayBuffer());
         const linhas = pags.flat(); texto = linhas.join('\n');
         const nomes = nomesPortadores();
-        const r = lerLinhas(linhas, tipo, tipo === 'fatura' ? ref : mesAtual(), nomes); itens = r.itens; totalLido = r.totalLido;
-        if (tipo === 'extrato') { // recalcula ano com base na maior data encontrada
+        const doPdf = mesDoPdf(linhas, tipo); if (tipo === 'fatura') mesArquivo = doPdf;
+        const r = lerLinhas(linhas, tipo, doPdf || (tipo === 'fatura' ? ref : mesAtual()), nomes); itens = r.itens; totalLido = r.totalLido;
+        if (tipo === 'extrato' && !doPdf) { // recalcula ano com base na maior data encontrada
           const mx = itens.map(i => i.data.slice(0, 7)).sort().pop(); if (mx) { const r2 = lerLinhas(linhas, tipo, mx > mesAtual() ? mesAtual() : mx); itens = r2.itens; }
         }
       } else if (nome.endsWith('.xlsx')) {
