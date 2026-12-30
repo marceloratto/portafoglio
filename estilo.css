@@ -159,8 +159,11 @@ svg text{font-family:inherit}
 #fab{position:fixed;right:20px;bottom:20px;width:58px;height:58px;border-radius:50%;background:var(--vermelho);color:#fff;border:0;font-size:30px;line-height:1;box-shadow:0 8px 24px rgba(208,35,43,.45);cursor:pointer;z-index:30}
 #fab:hover{background:var(--vermelho2)}
 .lock{font-size:11px}
+.folha{background:#fff;border-radius:var(--raio);box-shadow:var(--sombra);padding:24px 28px;max-width:900px}
+.folha h2{margin:0 0 4px}
 @media print{
-  #side,.noprint,.ctrl,#fab{display:none!important}
+  .folha{box-shadow:none;padding:0;max-width:none} .folha tr{break-inside:avoid}
+  #side,.noprint,.ctrl,#fab,#toast{display:none!important}
   #app{display:block} #main{padding:0}
   body{background:#fff;font-size:11px}
   .card{box-shadow:none;border:1px solid #ddd;break-inside:avoid}

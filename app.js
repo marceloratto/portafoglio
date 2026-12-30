@@ -485,8 +485,8 @@ function render() {
   $('#bsair').onclick = e => { e.preventDefault(); sair(); };
   $('#menu').onclick = () => $('#side').classList.toggle('aberto');
   $('#fab').onclick = lancamentoRapido;
-  $('#fab').classList.toggle('hidden', ui.view === 'importar');
-  const V = {painel: vPainel, resumo: vResumo, lancamentos: vLanc, importar: vImportar, reembolsos: vReembolsos, fixas: vFixas, filhos: vFilhos, contas: vContas, milhas: vMilhas, investimentos: vInvest, metas: vMetas, config: vConfig};
+  $('#fab').classList.toggle('hidden', ui.view === 'importar' || ui.view === 'extrato');
+  const V = {painel: vPainel, resumo: vResumo, lancamentos: vLanc, importar: vImportar, reembolsos: vReembolsos, extrato: vExtrato, fixas: vFixas, filhos: vFilhos, contas: vContas, milhas: vMilhas, investimentos: vInvest, metas: vMetas, config: vConfig};
   $('#main').innerHTML = ''; (V[ui.view] || vPainel)($('#main'));
 }
 function topo(titulo, {mes = false, pessoa = true, extra = ''} = {}) {
@@ -1308,7 +1308,7 @@ function vReembolsos(el) {
     <div class="card kpi"><div class="lb">Cartões de ${esc(titular().nome)}</div><div class="v">${fmtR(r.meus)}</div><div class="s">fica por sua conta</div></div></div>`
     : '<div class="card"><div class="vazio">Cadastre em “+ Quem reembolsa” os nomes que devolvem dinheiro a você.</div></div>'}
   ${r.pessoas.length && r.semDono.length ? `<div class="card" style="margin-top:16px"><h3>Sem definir quem paga (${r.semDono.length})</h3><div class="tw"><table class="t"><tbody>${r.semDono.map(l => `<tr><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}</td><td>${selQuem('', `data-quem="${l.id}"`, '? escolher')}</td><td class="r"><b>${fmtR(-l.valor)}</b></td></tr>`).join('')}</tbody></table></div></div>` : ''}
-  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.length ? `<button class="btn sm ghost" data-lista="${p.id}">Copiar para planilha</button> ` : ''}${p.itens.some(l => !l.reemb) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
+  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.length || p.ant.length ? `<button class="btn sm pri" data-extrato="${p.id}">Gerar extrato</button> ` : ''}${p.itens.length ? `<button class="btn sm ghost" data-lista="${p.id}">Copiar para planilha</button> ` : ''}${p.itens.some(l => !l.reemb) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
     ${p.itens.length ? `<div class="tw"><table class="t"><thead><tr><th>Pago</th><th>Data</th><th>Compra</th><th>Quem paga</th><th class="r">Valor</th></tr></thead><tbody>${p.itens.map(linha).join('')}<tr class="tot"><td></td><td></td><td>Total</td><td></td><td class="r">${fmtR(p.total)}</td></tr></tbody></table></div>` : '<div class="vazio">Nada neste mês.</div>'}</div>`).join('')}
   <div class="grid g2" style="margin-top:16px">
     <div class="card"><h3>Regras de quem paga <span class="x"><button class="btn sm" id="bnrq">+ Nova</button></span></h3>
@@ -1319,6 +1319,7 @@ function vReembolsos(el) {
   ligarTopo(el); ligarQuem(el);
   const marcar = (l, sim) => { if (sim) l.reemb = {em: hoje(), por: USER.nome}; else delete l.reemb; };
   el.querySelectorAll('[data-pago]').forEach(b => b.onchange = () => { marcar(S.lancamentos.find(l => l.id === b.dataset.pago), b.checked); salvar(); render(); });
+  el.querySelectorAll('[data-extrato]').forEach(b => b.onclick = () => { ui.extrato = {quem: b.dataset.extrato, ant: false}; ui.view = 'extrato'; render(); scrollTo(0, 0); });
   el.querySelectorAll('[data-lista]').forEach(b => b.onclick = () => {
     // duas colunas (descrição, valor), prontas para colar na planilha
     const txt = r.pessoas.find(p => p.id === b.dataset.lista).itens.map(l => `${celula(rotuloDe(l))}\t${numCsv(-l.valor)}`).join('\n');
@@ -1338,6 +1339,35 @@ function vReembolsos(el) {
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csvReembolso(m)], {type: 'text/csv;charset=utf-8'})); a.download = `reembolsos_${m}.csv`; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   };
+}
+/* extrato detalhado para entregar a quem reembolsa (imprimir ou salvar em PDF) */
+function vExtrato(el) {
+  const m = ui.mes, p = resumoReembolso(m).pessoas.find(x => x.id === ui.extrato?.quem);
+  if (!p) { ui.view = 'reembolsos'; return render(); }
+  const ordem = ls => [...ls].sort((a, b) => a.data.localeCompare(b.data));
+  const itens = ordem(ui.extrato.ant ? [...p.ant, ...p.itens] : p.itens);
+  const total = somaGasto(itens), recebido = somaGasto(itens.filter(l => l.reemb));
+  const nome = l => { const r = regraDe(l.desc); return r && r.quem === l.resp && r.rotulo ? r.rotulo : ''; };
+  const porTipo = {}; for (const l of itens) { const k = nome(l) || cat(l.cat).nome; (porTipo[k] = porTipo[k] || []).push(l); }
+  el.innerHTML = `<div class="ctrl noprint" style="margin-bottom:14px"><button class="btn" id="xv">‹ Voltar</button><button class="btn pri" id="xp">Imprimir / salvar PDF</button>
+    ${p.ant.length ? `<label class="chk"><input type="checkbox" id="xa" ${ui.extrato.ant ? 'checked' : ''}> incluir pendências de meses anteriores (${fmtR(p.totalAnt)})</label>` : ''}</div>
+  <div class="folha">
+    <h2>Extrato de reembolso — ${esc(p.nome)}</h2>
+    <div class="muted">Competência: ${nomeMes(m)}${ui.extrato.ant ? ' e pendências anteriores' : ''} · a reembolsar a ${esc(titular().nome)} · emitido em ${fmtData(hoje())}</div>
+    <div class="filete"></div>
+    ${itens.length ? `<table class="t"><thead><tr><th>Data</th><th>Descrição</th><th>Pago com</th><th>Parcela</th><th class="r">Valor</th></tr></thead><tbody>
+    ${itens.map(l => `<tr><td class="small">${fmtData(l.data)}</td><td>${nome(l) ? `<b>${esc(nome(l))}</b><div class="small muted">${esc(l.desc)}</div>` : esc(l.desc)}${l.obs ? `<div class="small muted">${esc(l.obs)}</div>` : ''}${l.reemb ? `<div class="small pos">reembolsado em ${fmtData(l.reemb.em)}</div>` : ''}</td><td class="small">${esc(conta(l.conta)?.nome || '')}</td><td class="small">${esc(l.parcela || '')}</td><td class="r">${fmtR(-l.valor)}</td></tr>`).join('')}
+    <tr class="tot"><td colspan="4">Total (${itens.length} itens)</td><td class="r">${fmtR(total)}</td></tr>
+    ${recebido ? `<tr><td colspan="4">Já reembolsado</td><td class="r">${fmtR(recebido)}</td></tr><tr class="tot"><td colspan="4">Saldo a reembolsar</td><td class="r">${fmtR(total - recebido)}</td></tr>` : ''}
+    </tbody></table>
+    <h3 style="margin-top:22px">Resumo</h3><table class="t"><tbody>${Object.entries(porTipo).map(([k, ls]) => [k, somaGasto(ls), ls.length]).sort((a, b) => b[1] - a[1]).map(([k, v, n]) => `<tr><td>${esc(k)}</td><td class="r small muted">${n}×</td><td class="r">${fmtR(v)}</td></tr>`).join('')}</tbody></table>` : '<div class="vazio">Nada a reembolsar neste mês.</div>'}
+  </div>`;
+  el.querySelector('#xv').onclick = () => { ui.view = 'reembolsos'; render(); };
+  el.querySelector('#xp').onclick = () => {
+    // o navegador usa o título como nome do arquivo PDF
+    const t = document.title; document.title = `Reembolso ${p.nome} ${m}`; addEventListener('afterprint', () => document.title = t, {once: true}); print();
+  };
+  const xa = el.querySelector('#xa'); if (xa) xa.onchange = () => { ui.extrato.ant = xa.checked; render(); };
 }
 function editarPagador(p) {
   const novo = !p; p = p || {};
