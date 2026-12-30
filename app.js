@@ -864,7 +864,7 @@ function agruparLinhas(itens, largura) {
 }
 const RE_VAL = '(-\\s?)?(?:R\\$\\s?)?(-\\s?)?(\\d{1,3}(?:\\.\\d{3})*,\\d{2})(\\s?[-DC](?![A-Za-z]))?';
 const RE_DATA = '(\\d{2}\\/\\d{2}(?:\\/\\d{2,4})?|\\d{2}\\s?(?:JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)[A-Z]*\\.?)';
-const IGNORAR = /(SALDO ANTERIOR|SALDO DO DIA|SALDO FINAL|SALDO DISPON|SALDO EM C|TOTAL DA FATURA|TOTAL DESTA FATURA|TOTAL DE |TOTAL GERAL|SUBTOTAL|LIMITE |PAGAMENTO MINIMO|PAGAMENTO MÍNIMO|VALOR MINIMO|VENCIMENTO|^TOTAL\b|SALDO\s*$|S A L D O|LANCAMENTOS NO CARTAO|ENCARGOS PARA O PROXIMO|PROXIMA FATURA|CET\b|TAXA DE JUROS|JUROS DO ROTATIVO|EQUIVALENTE)/i;
+const IGNORAR = /(SALDO ANTERIOR|SALDO DO DIA|SALDO FINAL|SALDO DISPON|SALDO EM C|TOTAL DA FATURA|TOTAL DESTA FATURA|TOTAL DE |TOTAL GERAL|SUBTOTAL|LIMITE |PAGAMENTO MINIMO|PAGAMENTO MÍNIMO|VALOR MINIMO|VENCIMENTO|^TOTAL\b|^SALDO\b|SALDO\s*$|S A L D O|LANCAMENTOS NO CARTAO|ENCARGOS PARA O PROXIMO|PROXIMA FATURA|CET\b|TAXA DE JUROS|JUROS DO ROTATIVO|EQUIVALENTE)/i;
 const SAIDA_KW = /(PIX ENVIADO|PIX TRANSF|PIX - ENV|TRANSF ENVIADA|TED ENVIADA|DOC ENVIADO|PAGTO|PAGAMENTO|PAG\b|COMPRA|SAQUE|DEBITO|DÉBITO|TARIFA|IOF|BOLETO|APLICACAO|APLIC\b|CARTAO|ENVIADO)/i;
 const ENTRADA_KW = /(PIX RECEBIDO|PIX - REC|RECEBID|TED RECEBIDA|TRANSF RECEBIDA|CREDITO|CRÉDITO|SALARIO|SALÁRIO|DEPOSITO|DEPÓSITO|RESGATE|RENDIMENTO|ESTORNO|DEVOLUCAO|REEMBOLSO|PROVENTO|DIVIDENDO)/i;
 function dataPara(dStr, refMes, modo) {
@@ -885,7 +885,7 @@ function secaoDe(linha, nomes) {
   return nomes.find(n => palavras.includes(n.chave))?.id || null;
 }
 function lerLinhas(linhas, modo, refMes, nomes = []) {
-  const re = new RegExp(RE_DATA + '\\s+(.+?)\\s+' + RE_VAL + '(?=\\s|$)', 'gi');
+  const re = new RegExp((modo === 'extrato' ? '^\\s*' : '') + RE_DATA + '\\s+(.+?)\\s+' + RE_VAL + '(?=\\s|$)', 'gi');
   const reSemData = new RegExp('^\\s*([A-Za-zÀ-ú*].+?)\\s+' + RE_VAL + '(?=\\s|$)', 'i');
   const out = []; let ultimaData = null; let totalLido = null; let secao = null;
   for (const linha of linhas) {
@@ -900,21 +900,30 @@ function lerLinhas(linhas, modo, refMes, nomes = []) {
       out.push({...montarItem(data, desc, m[3], m[4], m[5], m[6], modo), secao}); ultimaData = data; achou = true;
     }
     if (!achou && modo === 'fatura') secao = secaoDe(L, nomes) || secao;
+    // fatura (ex.: Caixa): anuidade e tarifas vêm sem data, mas com D ou C no valor
+    if (!achou && modo === 'fatura') {
+      const s = L.match(/^\s*([A-Za-zÀ-ú*].+?)\s+(\d{1,3}(?:\.\d{3})*,\d{2})\s?([DC])\s*$/);
+      if (s && !IGNORAR.test(s[1]) && !/\bTOTAL\b/i.test(s[1]) && parseBR(s[2]) > 0) out.push({...montarItem(ultimaData || refMes + '-01', s[1].replace(/\s{2,}/g, ' ').trim(), '', '', s[2], s[3], modo, true), secao});
+    }
     if (!achou && modo === 'extrato' && ultimaData) {
       const s = L.match(reSemData);
       if (s && !IGNORAR.test(s[1]) && s[1].length > 2) out.push(montarItem(ultimaData, s[1].replace(/\s{2,}/g, ' ').trim(), s[2], s[3], s[4], s[5], modo, true));
     }
   }
+  // extrato que marca as saídas com "-" no fim (ex.: Itaú): valor sem sinal é entrada
+  if (modo === 'extrato' && out.filter(i => i.menos).length >= 3 && !out.some(i => i.letra))
+    out.forEach(i => { if (i.incerto) { i.valor = Math.abs(i.valor); i.incerto = false; } });
   return {itens: out, totalLido};
 }
 function montarItem(data, desc, n1, n2, num, suf, modo, semData) {
   let v = parseBR(num); const negTxt = !!(n1 || n2 || (suf && /-|D/i.test(suf))); const cred = !!(suf && /C/i.test(suf));
   let valor;
-  if (modo === 'fatura') valor = negTxt || /ESTORNO|PAGAMENTO|CREDITO|CRÉDITO|DEVOLU/i.test(desc) ? v : -v;
+  if (modo === 'fatura' && /[DC]/i.test(suf || '')) valor = cred ? v : -v; // D = compra, C = crédito
+  else if (modo === 'fatura') valor = negTxt || /ESTORNO|PAGAMENTO|CREDITO|CRÉDITO|DEVOLU/i.test(desc) ? v : -v;
   else { if (negTxt) valor = -v; else if (cred) valor = v; else if (ENTRADA_KW.test(desc)) valor = v; else if (SAIDA_KW.test(desc)) valor = -v; else valor = -v; }
-  const pm = desc.match(/(?:PARC(?:ELA)?\.?\s*)?\b(\d{1,2})\s?\/\s?(\d{1,2})\b(?!\/)/i);
+  const pm = desc.match(/(?:PARC(?:ELA)?\.?\s*)?\b(\d{1,2})\s?\/\s?(\d{1,2})\b(?!\/)/i) || (modo === 'fatura' && desc.match(/\b(\d{2}) DE (\d{2})\b/));
   let parcela = ''; if (pm && +pm[1] >= 1 && +pm[2] >= 2 && +pm[2] <= 48 && +pm[1] <= +pm[2]) parcela = (+pm[1]) + '/' + (+pm[2]);
-  return {data, desc, valor, parcela, incerto: modo === 'extrato' && !negTxt && !cred, semData: !!semData};
+  return {data, desc, valor, parcela, incerto: modo === 'extrato' && !negTxt && !cred, semData: !!semData, menos: /-/.test(suf || ''), letra: /[DC]/i.test(suf || '')};
 }
 function lerOFX(txt, modo) {
   const out = [];
@@ -1031,6 +1040,14 @@ async function lerTexto(file) {
   try { return new TextDecoder('utf-8', {fatal: true}).decode(b); } catch (e) { return new TextDecoder('windows-1252').decode(b); }
 }
 
+// pagamento de fatura e aplicação automática não são gasto nem receita
+function categoriaInterna(desc) {
+  const d = norm(desc), por = re => S.categorias.find(c => re.test(norm(c.nome)))?.id || '';
+  if (/^REND PAGO APLIC/.test(d)) return por(/^RENDIMENTOS/);
+  if (/^(APL|RES) APLIC AUT/.test(d)) return por(/^TRANSFERENCIA ENTRE/);
+  if (/^(FATURA PAGA |PAG BOLETO CARTOES|PAGAMENTO (COM|EFETUADO|RECEBIDO)|OBRIGADO PELO PAGAMENTO)/.test(d)) return por(/^PAGAMENTO DE FATURA/);
+  return '';
+}
 let IMP = null; // estado da importação em andamento
 function vImportar(el) {
   if (IMP && IMP.itens) return vRevisao(el);
@@ -1110,9 +1127,9 @@ function vImportar(el) {
         const k = chaveDup(contaId, i); let dup = existentes.has(k) || (i.fitid && fitids.has(i.fitid));
         const repetidoNoArquivo = vistos.has(k); vistos.add(k);
         let catId = aplicarRegras(i.desc);
-        if (tipo === 'fatura' && /^PAGAMENTO (COM|EFETUADO|RECEBIDO)/.test(norm(i.desc))) catId = S.categorias.find(c => c.tipo === 'neutro' && /FATURA/.test(norm(c.nome)))?.id || catId;
         // possível duplicata de conta fixa já marcada como paga manualmente
         let dupFixa = !dup && S.lancamentos.some(l => l.origem === 'fixa' && l.mesRef === mesRef && Math.abs(Math.abs(l.valor) - Math.abs(i.valor)) < 0.01);
+        catId = categoriaInterna(i.desc) || catId;
         // quem paga: a seção do cartão adicional vale mais que a regra do estabelecimento
         const doAdicional = i.secao && i.secao !== 'eu' ? i.secao : '';
         const resp = doAdicional || regraQuem(i.desc) || (cat(catId).tipo === 'neutro' ? 'eu' : '');
