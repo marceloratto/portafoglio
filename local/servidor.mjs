@@ -91,6 +91,6 @@ servidor.on('error', e => {
   console.log('O Portafoglio já está aberto.'); abrirNavegador();
 });
 servidor.listen(PORTA, '127.0.0.1', () => {
-  console.log(`Portafoglio aberto em ${URL_APP}\nDados cifrados em ${ARQUIVO}\nFeche esta janela para encerrar.`);
+  console.log(`Portafoglio aberto em ${URL_APP}\nDados cifrados em ${ARQUIVO}`);
   abrirNavegador();
 });
