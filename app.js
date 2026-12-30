@@ -472,7 +472,7 @@ function mesFatura(c, data) {
 
 /* ---------------- navegação ---------------- */
 const NAV = [
-  ['painel', '◉', 'Painel'], ['resumo', '▤', 'Resumo mensal'], ['lancamentos', '≡', 'Lançamentos'], ['importar', '⇪', 'Importar faturas/extratos'], ['reembolsos', '⇄', 'Reembolsos'],
+  ['painel', '◉', 'Painel'], ['resumo', '▤', 'Resumo mensal'], ['lancamentos', '≡', 'Lançamentos'], ['importar', '⇪', 'Importar faturas/extratos'], ['reembolsos', '⇄', 'Reembolsos'], ['emprestimos', '$', 'Empréstimos'],
   '-', ['fixas', '↻', 'Contas fixas'], ['filhos', '☺', 'Cobrança dos filhos'], ['contas', '▭', 'Cartões e contas'], ['milhas', '✈', 'Milhas e pontos'],
   '-', ['investimentos', '▲', 'Investimentos'], ['metas', '◎', 'Reservas e metas'], '-', ['config', '⚙', 'Configurações'],
 ];
@@ -486,7 +486,7 @@ function render() {
   $('#menu').onclick = () => $('#side').classList.toggle('aberto');
   $('#fab').onclick = lancamentoRapido;
   $('#fab').classList.toggle('hidden', ui.view === 'importar' || ui.view === 'extrato');
-  const V = {painel: vPainel, resumo: vResumo, lancamentos: vLanc, importar: vImportar, reembolsos: vReembolsos, extrato: vExtrato, fixas: vFixas, filhos: vFilhos, contas: vContas, milhas: vMilhas, investimentos: vInvest, metas: vMetas, config: vConfig};
+  const V = {painel: vPainel, resumo: vResumo, lancamentos: vLanc, importar: vImportar, reembolsos: vReembolsos, emprestimos: vEmprestimos, extrato: vExtrato, fixas: vFixas, filhos: vFilhos, contas: vContas, milhas: vMilhas, investimentos: vInvest, metas: vMetas, config: vConfig};
   $('#main').innerHTML = ''; (V[ui.view] || vPainel)($('#main'));
 }
 function topo(titulo, {mes = false, pessoa = true, extra = ''} = {}) {
@@ -630,6 +630,11 @@ function alertas(m) {
   // backup
   const ub = S.config.ultimoBackup; const dias = ub ? diasEntre(ub.slice(0, 10), h) : null;
   if (dias == null || dias > 30) a.push({t: dias == null ? 'Nenhum backup exportado ainda' : `Último backup há ${dias} dias`, s: LOCAL ? 'Guarde uma cópia fora deste computador (pendrive, por exemplo).' : 'Os dados estão cifrados na nuvem, mas uma cópia extra é sempre bom ter.', cls: '', btn: '<button class="btn sm" data-acao="backup">Exportar</button>'});
+  // empréstimos a receber
+  for (const e of S.config.emprestimos || []) for (const p of parcelasDe(e)) {
+    const d = diasEntre(h, p.venc);
+    if (!p.pago && d <= 7) a.push({t: `${esc(e.nome)}: parcela ${p.n}/${e.qtd} ${d < 0 ? 'atrasada há ' + (-d) + ' dia(s)' : d === 0 ? 'vence hoje' : 'vence em ' + d + ' dia(s)'}`, s: `${fmtR(e.valor)} a receber`, cls: d < 0 ? 'red' : 'warn'});
+  }
   // contas fixas
   for (const f of fixasVisiveis(m)) {
     const pg = S.pagFixas[m]?.[f.id]; if (pg) continue;
@@ -1582,6 +1587,59 @@ function editarRegraQuem(g) {
     {k: 'rotulo', label: 'Nome curto na planilha (opcional)', ph: 'Ex.: posto'},
   ], g, v => { if (norm(v.termo).length < 3) { toast('Use pelo menos 3 letras.'); return false; } const c = cfgReemb(); if (!novo) c.regras = c.regras.filter(x => x.id !== g.id); guardarRegraQuem(v.termo, v.quem); c.regras[c.regras.length - 1].rotulo = v.rotulo.trim(); },
   {aoExcluir: novo ? null : () => { const c = cfgReemb(); c.regras = c.regras.filter(x => x.id !== g.id); }});
+}
+
+/* =====================================================================
+   EMPRÉSTIMOS A RECEBER
+   ===================================================================== */
+// parcela n vence no dia do 1º vencimento, n-1 meses depois
+function parcelasDe(e) {
+  const ini = e.primeiro.slice(0, 7), dia = +e.primeiro.slice(8, 10);
+  return Array.from({length: e.qtd}, (_, i) => ({n: i + 1, venc: vencimentoFixa({dia}, addMes(ini, i)), pago: e.pagas?.[i + 1] || ''}));
+}
+function vEmprestimos(el) {
+  const es = S.config.emprestimos || [], h = hoje();
+  const todas = es.flatMap(e => parcelasDe(e).map(p => ({...p, valor: e.valor})));
+  const soma = ps => ps.reduce((s, p) => s + p.valor, 0);
+  const prox = addMes(mesAtual(), 1);
+  el.innerHTML = topo('Empréstimos a receber', {pessoa: false, extra: '<button class="btn pri" id="bnovo">+ Empréstimo</button>'}) + `
+  <div class="grid g3">
+    <div class="card kpi dest"><div class="lb">Falta receber</div><div class="v">${fmtR(soma(todas.filter(p => !p.pago)))}</div></div>
+    <div class="card kpi"><div class="lb">Já recebido</div><div class="v pos">${fmtR(soma(todas.filter(p => p.pago)))}</div></div>
+    <div class="card kpi"><div class="lb">Previsto em ${nomeMes(prox)}</div><div class="v">${fmtR(soma(todas.filter(p => !p.pago && p.venc.startsWith(prox))))}</div></div>
+  </div>
+  ${es.length ? '' : '<div class="card" style="margin-top:16px"><div class="vazio">Cadastre o que você emprestou e acompanhe as parcelas.</div></div>'}
+  ${es.map(e => { const ps = parcelasDe(e), pagas = ps.filter(p => p.pago).length;
+    return `<div class="card" style="margin-top:16px"><h3>${esc(e.nome)} <span class="x"><button class="btn sm ghost" data-ed="${e.id}">Editar</button></span></h3>
+    <div class="small muted" style="margin-bottom:8px">${e.qtd} × ${fmtR(e.valor)} · ${pagas} recebida(s) · falta ${fmtR((e.qtd - pagas) * e.valor)}</div>
+    <div class="tw"><table class="t"><thead><tr><th>Recebida</th><th>Parcela</th><th>Vencimento</th><th>Situação</th><th class="r">Valor</th></tr></thead><tbody>
+    ${ps.map(p => `<tr><td><input type="checkbox" data-e="${e.id}" data-n="${p.n}" ${p.pago ? 'checked' : ''}></td><td>${p.n}/${e.qtd}</td><td>${fmtData(p.venc)}</td><td>${p.pago ? `<span class="tag ok">recebida em ${fmtData(p.pago)}</span>` : p.venc < h ? '<span class="tag red">atrasada</span>' : '<span class="tag">a vencer</span>'}</td><td class="r">${fmtR(e.valor)}</td></tr>`).join('')}
+    </tbody></table></div></div>`; }).join('')}`;
+  el.querySelector('#bnovo').onclick = () => editarEmprestimo();
+  el.querySelectorAll('[data-ed]').forEach(b => b.onclick = () => editarEmprestimo(es.find(e => e.id === b.dataset.ed)));
+  el.querySelectorAll('[data-n]').forEach(b => b.onchange = () => {
+    const e = es.find(x => x.id === b.dataset.e); e.pagas = e.pagas || {};
+    if (b.checked) e.pagas[b.dataset.n] = hoje(); else delete e.pagas[b.dataset.n];
+    salvar(); render();
+  });
+}
+function editarEmprestimo(e) {
+  const novo = !e; e = e || {};
+  formModal(novo ? 'Novo empréstimo' : 'Editar empréstimo', [
+    {k: 'nome', label: 'Para quem (e do quê)', req: true, ph: 'Ex.: João – carro'},
+    {k: 'valor', label: 'Valor de cada parcela (R$)', type: 'money', req: true, half: true},
+    {k: 'qtd', label: 'Número de parcelas', type: 'number', min: 1, max: 360, req: true, half: true},
+    {k: 'primeiro', label: 'Vencimento da 1ª parcela', type: 'date', req: true, help: 'As demais vencem no mesmo dia, mês a mês.'},
+    ...(novo ? [{k: 'jaPagas', label: 'Parcelas já recebidas', type: 'number', min: 0}] : []),
+  ], e, v => {
+    if (v.valor <= 0 || v.qtd < 1) { toast('Informe valor e número de parcelas.'); return false; }
+    const ja = v.jaPagas; delete v.jaPagas; Object.assign(e, v); e.qtd = Math.min(360, Math.floor(e.qtd));
+    if (novo) {
+      e.id = uid(); e.pagas = {};
+      parcelasDe(e).slice(0, ja || 0).forEach(p => e.pagas[p.n] = p.venc);
+      (S.config.emprestimos = S.config.emprestimos || []).push(e);
+    }
+  }, {aoExcluir: novo ? null : () => { S.config.emprestimos = S.config.emprestimos.filter(x => x.id !== e.id); }});
 }
 
 /* =====================================================================
