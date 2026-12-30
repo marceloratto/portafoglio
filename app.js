@@ -103,6 +103,7 @@ function estadoNovo(nomes) {
 }
 
 /* ---------------- Firebase ---------------- */
+const LOCAL = !!window.PF_LOCAL; // rodando só neste computador (ver local/)
 const fbApp = initializeApp(FIREBASE_CONFIG);
 const auth = getAuth(fbApp);
 const db = getDatabase(fbApp);
@@ -170,16 +171,17 @@ async function salvarAgora() {
   }
   for (const col of COLS_MAP) for (const k of Object.keys(S[col])) atual.set(col + '/' + k, {col, id: k, o: S[col][k], priv: false});
   atual.set('cfg/config', {col: 'cfg', id: 'config', o: S.config, priv: false});
-  const upd = {};
+  const upd = {}, confirmar = [];
   for (const [k, v] of atual) {
     const j = JSON.stringify(v.o), p = caminho(v.col, v.id, v.priv), old = SNAP.get(k);
     if (old && old.j === j && old.p === p) continue;
     upd[p] = await encItem(v.priv ? PCHAVE : CHAVE, v.o);
     if (old && old.p !== p) upd[old.p] = null;
-    SNAP.set(k, {j, p});
+    confirmar.push(() => SNAP.set(k, {j, p}));
   }
-  for (const [k, old] of [...SNAP]) if (!atual.has(k)) { upd[old.p] = null; SNAP.delete(k); }
+  for (const [k, old] of SNAP) if (!atual.has(k)) { upd[old.p] = null; confirmar.push(() => SNAP.delete(k)); }
   if (Object.keys(upd).length) await update(ref(db, 'pf'), upd);
+  confirmar.forEach(f => f());
 }
 
 /* recebe alterações feitas no outro aparelho / pelo outro usuário */
@@ -216,13 +218,13 @@ function agendarRender() {
 document.addEventListener('focusout', () => { if (renderPendente && $('#modal').classList.contains('hidden')) setTimeout(() => { if (renderPendente && S && !(document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))) { renderPendente = false; ordenarEstado(); render(); } }, 300); });
 
 /* ---------------- telas de acesso ---------------- */
-const TOPO_LOCK = () => `<div class="marca"><img class="ico" src="icone-192.png" alt="" style="width:64px;height:64px;border:2px solid #141414"><div><div class="nome" style="font-size:22px">Portafoglio</div><div class="sub">finanças da família · cifrado de ponta a ponta</div></div></div><div class="filete"></div>`;
+const TOPO_LOCK = () => `<div class="marca"><img class="ico" src="icone-192.png" alt="" style="width:64px;height:64px;border:2px solid #141414"><div><div class="nome" style="font-size:22px">Portafoglio</div><div class="sub">finanças da família · ${LOCAL ? 'neste computador' : 'cifrado de ponta a ponta'}</div></div></div><div class="filete"></div>`;
 function lockBox(html) {
   $('#app').classList.add('hidden'); $('#modal').classList.add('hidden'); $('#lock').classList.remove('hidden');
   const b = $('#lockbox'); b.innerHTML = TOPO_LOCK() + html; return b;
 }
 function botaoSair(b) { const s = b.querySelector('#lnksair'); if (s) s.onclick = e => { e.preventDefault(); sair(); }; }
-const SAIR = `<p class="small muted" style="margin-top:14px"><a href="#" id="lnksair">Sair desta conta</a></p>`;
+const SAIR = LOCAL ? '' : `<p class="small muted" style="margin-top:14px"><a href="#" id="lnksair">Sair desta conta</a></p>`;
 function erroAuth(e) {
   const c = e.code || '';
   if (/invalid-credential|wrong-password|user-not-found|invalid-login/.test(c)) return 'E-mail ou senha incorretos.';
@@ -445,7 +447,7 @@ function limparSessao() {
   $('#main').innerHTML = '';
 }
 async function bloquear(msg) { try { await salvar(true); } catch (e) {} const u = auth.currentUser; limparSessao(); if (u) telaDesbloquear(u, msg); else telaLogin(); }
-async function sair() { try { if (S) await salvar(true); } catch (e) {} limparSessao(); await signOut(auth); telaLogin('Você saiu.'); }
+async function sair() { if (LOCAL) return bloquear('Bloqueado.'); try { if (S) await salvar(true); } catch (e) {} limparSessao(); await signOut(auth); telaLogin('Você saiu.'); }
 function migrar() {
   S.config = S.config || {}; S.cobrancas = S.cobrancas || {}; S.pagFixas = S.pagFixas || {};
   COLS_ARR.forEach(k => S[k] = S[k] || []);
@@ -477,7 +479,8 @@ const NAV = [
 function render() {
   $('#nav').innerHTML = NAV.map(n => n === '-' ? '<div class="sep"></div>' : `<button data-v="${n[0]}" class="${ui.view === n[0] ? 'on' : ''}"><span class="ic">${n[1]}</span>${n[2]}</button>`).join('');
   $('#nav').querySelectorAll('button').forEach(b => b.onclick = () => { ui.view = b.dataset.v; $('#side').classList.remove('aberto'); render(); scrollTo(0, 0); });
-  $('#rod').innerHTML = `Conectado: <b>${esc(USER.nome)}</b><br><a href="#" id="blq" style="color:#fff">Bloquear</a> · <a href="#" id="bsair" style="color:#fff">Sair</a><div style="margin-top:8px">Cifrado de ponta a ponta · ${VERSAO}</div>`;
+  $('#rod').innerHTML = `Conectado: <b>${esc(USER.nome)}</b><br><a href="#" id="blq" style="color:#fff">Bloquear</a> · <a href="#" id="bsair" style="color:#fff">Sair</a><div style="margin-top:8px">${LOCAL ? 'Só neste computador' : 'Cifrado de ponta a ponta'} · ${VERSAO}</div>`;
+  if (LOCAL) { $('#bsair').previousSibling.remove(); $('#bsair').classList.add('hidden'); }
   $('#blq').onclick = e => { e.preventDefault(); bloquear('Bloqueado.'); };
   $('#bsair').onclick = e => { e.preventDefault(); sair(); };
   $('#menu').onclick = () => $('#side').classList.toggle('aberto');
@@ -626,7 +629,7 @@ function alertas(m) {
   const a = [], h = hoje();
   // backup
   const ub = S.config.ultimoBackup; const dias = ub ? diasEntre(ub.slice(0, 10), h) : null;
-  if (dias == null || dias > 30) a.push({t: dias == null ? 'Nenhum backup exportado ainda' : `Último backup há ${dias} dias`, s: 'Os dados estão cifrados na nuvem, mas uma cópia extra é sempre bom ter.', cls: '', btn: '<button class="btn sm" data-acao="backup">Exportar</button>'});
+  if (dias == null || dias > 30) a.push({t: dias == null ? 'Nenhum backup exportado ainda' : `Último backup há ${dias} dias`, s: LOCAL ? 'Guarde uma cópia fora deste computador (pendrive, por exemplo).' : 'Os dados estão cifrados na nuvem, mas uma cópia extra é sempre bom ter.', cls: '', btn: '<button class="btn sm" data-acao="backup">Exportar</button>'});
   // contas fixas
   for (const f of fixasVisiveis(m)) {
     const pg = S.pagFixas[m]?.[f.id]; if (pg) continue;
@@ -1654,7 +1657,7 @@ async function vConfig(el) {
   </div>
   <div class="grid g2" style="margin-top:16px">
     <div class="card"><h3>Backup</h3>
-      <p class="small">Os dados ficam cifrados no Firebase. Mesmo assim, exporte um backup de vez em quando (ele também abre no Portafoglio offline). Itens marcados como privados não entram no backup.</p>
+      <p class="small">${LOCAL ? 'Os dados ficam cifrados só neste computador. Exporte um backup e guarde em outro lugar: se o PC quebrar, é a única cópia.' : 'Os dados ficam cifrados no Firebase. Mesmo assim, exporte um backup de vez em quando.'} Itens marcados como privados não entram no backup.</p>
       <div class="ctrl"><button class="btn pri" id="bexp">Exportar backup cifrado</button></div>
       <div class="small muted" style="margin-top:8px">Último backup: ${S.config.ultimoBackup ? fmtData(S.config.ultimoBackup.slice(0, 10)) : 'nunca'}</div>
     </div>
@@ -1675,6 +1678,12 @@ async function vConfig(el) {
   <div class="card" style="margin-top:16px"><h3>Mensagem de cobrança (WhatsApp)</h3>
     <textarea class="in" id="cmsg" style="min-height:110px">${esc(S.config.msgWhats)}</textarea><div class="small muted">Use {nome}, {mes} e {lista}.</div>
   </div>`;
+  if (LOCAL) {
+    el.querySelector('#bconv').nextElementSibling.remove(); el.querySelector('#bconv').previousElementSibling.previousElementSibling.remove();
+    el.querySelector('#bconv').previousElementSibling.remove(); el.querySelector('#bconv').classList.add('hidden');
+    for (const id of ['#b2fa', '#btracs']) el.querySelector(id)?.closest('.it').classList.add('hidden');
+    el.querySelector('#acessos').previousElementSibling.classList.add('hidden'); el.querySelector('#acessos').classList.add('hidden');
+  }
   el.querySelector('#cblq').onchange = e => { S.config.bloqueioMin = Math.max(1, +e.target.value || 10); salvar(); };
   el.querySelector('#cmsg').onchange = e => { S.config.msgWhats = e.target.value; salvar(); toast('Mensagem salva'); };
   el.querySelector('#bexp').onclick = exportarBackup;
