@@ -1,0 +1,26 @@
+# Este repositório é PÚBLICO. Nenhum extrato, fatura, backup ou dado financeiro pode subir.
+# Obs.: o .gitignore NÃO protege o envio pelo site do GitHub ("Add files via upload").
+
+# pastas de extratos
+portafoglio-contas/
+contas/
+extratos/
+faturas/
+comprovantes/
+dados/
+private/
+
+# formatos de extrato, planilha e backup, em qualquer pasta
+*.[oO][fF][xX]
+*.[qQ][fF][xX]
+*.[qQ][iI][fF]
+*.[cC][sS][vV]
+*.[tT][sS][vV]
+*.[tT][xX][tT]
+*.[pP][dD][fF]
+*.[xX][lL][sS]
+*.[xX][lL][sS][xX]
+*.[oO][dD][sS]
+*.[zZ][iI][pP]
+*.portafoglio
+*.familia

@@ -95,7 +95,7 @@ function estadoNovo(nomes) {
     ['APLICACAO', 'Aporte em investimentos'], ['APLIC ', 'Aporte em investimentos'], ['RESGATE', 'Rendimentos'], ['RENDIMENTO', 'Rendimentos'], ['DIVIDENDO', 'Rendimentos'], ['SALARIO', 'Salário / pró-labore'], ['PRO LABORE', 'Salário / pró-labore'], ['PRO-LABORE', 'Salário / pró-labore'],
   ].map(([termo, cat]) => ({id: uid(), termo, cat: c(cat)}));
   return {
-    versao: 1, criadoEm: new Date().toISOString(), pessoas, categorias: cats, regras, chavesSync: null,
+    versao: 1, criadoEm: new Date().toISOString(), pessoas, categorias: cats, regras,
     contas: [], lancamentos: [], fixas: [], pagFixas: {}, filhos: [], cobrancas: {}, milhas: [], investimentos: [], metas: [],
     config: {bloqueioMin: 10, ultimoBackup: null,
       msgWhats: 'Oi {nome}! Tudo bem? Me manda, por favor, as contas de {mes} para eu pagar:\n{lista}\nObrigado! 😊'},
@@ -131,9 +131,9 @@ async function encItem(k, obj) { const c = await cifrar(k, obj); return {iv: c.i
 async function decItem(k, v) { return decifrar(k, {iv: v.iv, dados: v.d}); }
 const caminho = (col, id, priv) => (priv ? `privado/${USER.uid}/dados/` : 'dados/') + col + '/' + id;
 
-function estadoVazio() { const s = {config: {}, chavesSync: null}; COLS_ARR.forEach(c => s[c] = []); COLS_MAP.forEach(c => s[c] = {}); return s; }
+function estadoVazio() { const s = {config: {}}; COLS_ARR.forEach(c => s[c] = []); COLS_MAP.forEach(c => s[c] = {}); return s; }
 function aplicarNoEstado(col, id, obj) {
-  if (col === 'cfg') { if (id === 'config') S.config = obj; else if (id === 'sync') S.chavesSync = obj; return; }
+  if (col === 'cfg') { if (id === 'config') S.config = obj; return; }
   if (COLS_MAP.includes(col)) { S[col][id] = obj; return; }
   const arr = S[col]; if (!arr) return; const i = arr.findIndex(x => x.id === id);
   if (i >= 0) arr[i] = obj; else arr.push(obj);
@@ -170,7 +170,6 @@ async function salvarAgora() {
   }
   for (const col of COLS_MAP) for (const k of Object.keys(S[col])) atual.set(col + '/' + k, {col, id: k, o: S[col][k], priv: false});
   atual.set('cfg/config', {col: 'cfg', id: 'config', o: S.config, priv: false});
-  if (S.chavesSync) atual.set('cfg/sync', {col: 'cfg', id: 'sync', o: S.chavesSync, priv: false});
   const upd = {};
   for (const [k, v] of atual) {
     const j = JSON.stringify(v.o), p = caminho(v.col, v.id, v.priv), old = SNAP.get(k);
@@ -193,7 +192,6 @@ function ouvir() {
     OUVINTES.push(onChildChanged(r, s => remoto(col, s.key, s.val(), priv, false)));
     OUVINTES.push(onChildRemoved(r, s => remoto(col, s.key, null, priv, true)));
   }
-  OUVINTES.push(onChildAdded(R('sync/inbox'), s => consumirSync(s.key)));
 }
 function desligarOuvintes() { OUVINTES.forEach(f => { try { f(); } catch (e) {} }); OUVINTES = []; }
 async function remoto(col, id, val, priv, removido) {
@@ -347,7 +345,6 @@ function telaCriarCofre(user) {
       S.pessoas.forEach((p, i) => p.o = i); S.categorias.forEach((c, i) => c.o = i);
       const pessoaId = S.pessoas[0].id; if (est && S.pessoas[0]) S.pessoas[0].nome = S.pessoas[0].nome || n;
       USER = {uid: user.uid, nome: n, pessoa: pessoaId, email: user.email};
-      await criarChavesSync();
       const upd = {};
       upd['cofre/usuarios/' + user.uid] = {nome: n, pessoa: pessoaId, criadoEm: new Date().toISOString(), ...(await embrulhar(RAW, p))};
       upd[`privado/${user.uid}/chave`] = await embrulhar(PRAW, p);
@@ -357,12 +354,6 @@ function telaCriarCofre(user) {
       entrar();
     } catch (x) { console.error(x); err.textContent = 'Falha: ' + (x.code || x.message); b.querySelector('#bcriar').disabled = false; }
   };
-}
-async function criarChavesSync() {
-  const kp = await crypto.subtle.generateKey({name: 'ECDH', namedCurve: 'P-256'}, true, ['deriveBits']);
-  const priv = await crypto.subtle.exportKey('jwk', kp.privateKey), pub = await crypto.subtle.exportKey('jwk', kp.publicKey);
-  S.chavesSync = {priv, pub, criadoEm: new Date().toISOString()};
-  await set(R('sync/pub'), {kty: pub.kty, crv: pub.crv, x: pub.x, y: pub.y});
 }
 function telaConvite(user) {
   const b = lockBox(`<h1>Entrar com convite</h1><p>Peça o <b>código de convite</b> a quem administra o Portafoglio. Depois crie a sua <b>senha do cofre</b> (fica só com você).</p>
@@ -432,7 +423,6 @@ async function carregarDados() {
     }
   }
   migrar(); ordenarEstado();
-  if (!S.chavesSync) { await criarChavesSync(); salvar(true); }
 }
 function entrar() {
   $('#lock').classList.add('hidden'); $('#app').classList.remove('hidden'); ultimaAtividade = Date.now();
@@ -472,82 +462,15 @@ document.addEventListener('visibilitychange', () => {
   else if (S && escondidoEm && Date.now() - escondidoEm > 2 * 60000) bloquear('Bloqueado (app ficou em segundo plano).');
 });
 
-/* ---------------- sincronização Open Finance (recebe do robô) ---------------- */
-async function chaveSync(epk) {
-  const priv = await crypto.subtle.importKey('jwk', S.chavesSync.priv, {name: 'ECDH', namedCurve: 'P-256'}, false, ['deriveBits']);
-  const pub = await crypto.subtle.importKey('jwk', epk, {name: 'ECDH', namedCurve: 'P-256'}, false, []);
-  const bits = await crypto.subtle.deriveBits({name: 'ECDH', public: pub}, priv, 256);
-  const hk = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: enc('portafoglio-sync')}, hk, {name: 'AES-GCM', length: 256}, false, ['decrypt']);
-}
-async function consumirSync(key) {
-  if (!S || !S.chavesSync) return;
-  let val = null;
-  const r = await runTransaction(R('sync/inbox/' + key), cur => { if (cur === null) return; val = cur; return null; }, {applyLocally: false}).catch(() => null);
-  if (!r || !r.committed || !val) return;
-  try {
-    const k = await chaveSync(val.epk);
-    const pt = await crypto.subtle.decrypt({name: 'AES-GCM', iv: unb64(val.iv)}, k, unb64(val.d));
-    aplicarSync(JSON.parse(new TextDecoder().decode(pt)));
-  } catch (e) { console.error(e); toast('Não consegui ler um pacote da sincronização.', 5000); }
-}
-const CAT_PLUGGY = [
-  [/grocer|supermarket|supermercado/i, 'Mercado'], [/restaurant|eating|food delivery|delivery|bakery|padaria|bar/i, 'Restaurantes e delivery'],
-  [/gas station|fuel|taxi|ride|transport|parking|toll|pedágio|vehicle|auto/i, 'Transporte e combustível'],
-  [/pharma|drugstore|health|hospital|clinic|dentist|laborat|medic/i, 'Saúde e farmácia'],
-  [/education|school|university|course|books/i, 'Educação'], [/stream|digital service|software|subscription|music|video/i, 'Assinaturas'],
-  [/travel|airline|airport|hotel|accommodation|accomodation|lodging|tour/i, 'Viagens'], [/cloth|apparel|shoe/i, 'Vestuário'],
-  [/electricity|water|gas\b|telecom|internet|mobile|phone|utilities/i, 'Contas de consumo'], [/rent|housing|condo|home/i, 'Moradia'],
-  [/insurance/i, 'Seguros'], [/pet|vet/i, 'Pets'], [/tax|interest|fee|iof|fine|bank fees/i, 'Impostos, taxas e juros'],
-  [/gift|donation|charity/i, 'Presentes e doações'], [/leisure|entertainment|gym|fitness|sport|games|cinema/i, 'Lazer'],
-  [/credit card payment|card payment/i, 'Pagamento de fatura'], [/same person transfer|transfer between/i, 'Transferência entre contas'],
-  [/salary|payroll|wage/i, 'Salário / pró-labore'], [/investment|savings|application/i, 'Aporte em investimentos'], [/income|yield|dividend|interest received/i, 'Rendimentos'],
-  [/shopping|electronics|department|online/i, 'Compras'],
-];
-function catPluggy(c) { if (!c) return ''; for (const [re, n] of CAT_PLUGGY) if (re.test(c)) { const x = S.categorias.find(k => k.nome === n); if (x) return x.id; } return ''; }
 function mesFatura(c, data) {
   let m = data.slice(0, 7); const d = +data.slice(8, 10);
   if (c && c.fechamento && c.vencimento) { if (d > c.fechamento) m = addMes(m, 1); if (c.vencimento <= c.fechamento) m = addMes(m, 1); }
   return m;
 }
-function aplicarSync(pl) {
-  S.config.mapaPluggy = S.config.mapaPluggy || {};
-  S.config.pluggy = {geradoEm: pl.geradoEm, itens: pl.itens || []};
-  const mapa = S.config.mapaPluggy; let novasContas = 0;
-  for (const a of pl.contas || []) {
-    if (mapa[a.id] && conta(mapa[a.id])) continue;
-    const tipo = a.type === 'CREDIT' ? 'cartao' : 'banco'; const fin = String(a.number || '').replace(/\D/g, '').slice(-4);
-    let c = S.contas.find(x => x.tipo === tipo && fin && x.final === fin && !Object.values(mapa).includes(x.id));
-    if (!c) {
-      c = {id: uid(), tipo, nome: (a.marketingName || a.name || 'Conta') + (fin ? ' ' + fin : ''), banco: a.banco || '', final: fin, dono: a.dono || S.pessoas[0]?.id || 'casal', origem: 'openfinance'};
-      if (a.credito) { if (a.credito.fechamento) c.fechamento = a.credito.fechamento; if (a.credito.vencimento) c.vencimento = a.credito.vencimento; if (a.credito.limite) c.limite = a.credito.limite; }
-      S.contas.push(c); novasContas++;
-    }
-    mapa[a.id] = c.id;
-    if (a.saldo != null) c.saldoBanco = {valor: a.saldo, em: pl.geradoEm};
-  }
-  const vistos = new Set(S.lancamentos.filter(l => l.pluggyId).map(l => l.pluggyId));
-  const porChave = new Map(S.lancamentos.filter(l => !l.pluggyId).map(l => [chaveDup(l.conta, l), l]));
-  let n = 0, vinc = 0;
-  for (const t of pl.transacoes || []) {
-    if (t.status && t.status !== 'POSTED') continue;
-    if (vistos.has(t.id)) continue;
-    const contaId = mapa[t.accountId]; const c = conta(contaId); if (!c) continue;
-    const valor = Math.round(Math.abs(t.amount) * 100) / 100 * (t.type === 'DEBIT' ? -1 : 1);
-    const data = String(t.date).slice(0, 10), desc = (t.description || '').replace(/\s{2,}/g, ' ').trim();
-    const ex = porChave.get(chaveDup(contaId, {data, valor, desc}));
-    if (ex) { ex.pluggyId = t.id; vinc++; vistos.add(t.id); continue; }
-    const mesRef = c.tipo === 'cartao' ? (t.cc?.billForecastDate && /^\d{4}-\d{2}$/.test(t.cc.billForecastDate) ? t.cc.billForecastDate : mesFatura(c, data)) : data.slice(0, 7);
-    const parcela = t.cc?.totalInstallments > 1 ? `${t.cc.installmentNumber || 1}/${t.cc.totalInstallments}` : '';
-    S.lancamentos.push({id: uid(), data, mesRef, desc, valor, cat: aplicarRegras(desc) || catPluggy(t.category), conta: contaId, parcela, origem: 'banco', pluggyId: t.id, autor: 'Sincronização'});
-    vistos.add(t.id); n++;
-  }
-  salvar(); ordenarEstado(); agendarRender();
-  if (n || novasContas) toast(`Banco sincronizado: ${n} lançamento(s) novo(s)` + (novasContas ? ` · ${novasContas} conta(s)/cartão(ões) adicionados` : ''), 5000);
-}
+
 /* ---------------- navegação ---------------- */
 const NAV = [
-  ['painel', '◉', 'Painel'], ['resumo', '▤', 'Resumo mensal'], ['lancamentos', '≡', 'Lançamentos'], ['importar', '⇪', 'Importar faturas/extratos'],
+  ['painel', '◉', 'Painel'], ['resumo', '▤', 'Resumo mensal'], ['lancamentos', '≡', 'Lançamentos'], ['importar', '⇪', 'Importar faturas/extratos'], ['reembolsos', '⇄', 'Reembolsos'],
   '-', ['fixas', '↻', 'Contas fixas'], ['filhos', '☺', 'Cobrança dos filhos'], ['contas', '▭', 'Cartões e contas'], ['milhas', '✈', 'Milhas e pontos'],
   '-', ['investimentos', '▲', 'Investimentos'], ['metas', '◎', 'Reservas e metas'], '-', ['config', '⚙', 'Configurações'],
 ];
@@ -560,7 +483,7 @@ function render() {
   $('#menu').onclick = () => $('#side').classList.toggle('aberto');
   $('#fab').onclick = lancamentoRapido;
   $('#fab').classList.toggle('hidden', ui.view === 'importar');
-  const V = {painel: vPainel, resumo: vResumo, lancamentos: vLanc, importar: vImportar, fixas: vFixas, filhos: vFilhos, contas: vContas, milhas: vMilhas, investimentos: vInvest, metas: vMetas, config: vConfig};
+  const V = {painel: vPainel, resumo: vResumo, lancamentos: vLanc, importar: vImportar, reembolsos: vReembolsos, fixas: vFixas, filhos: vFilhos, contas: vContas, milhas: vMilhas, investimentos: vInvest, metas: vMetas, config: vConfig};
   $('#main').innerHTML = ''; (V[ui.view] || vPainel)($('#main'));
 }
 function topo(titulo, {mes = false, pessoa = true, extra = ''} = {}) {
@@ -704,8 +627,6 @@ function alertas(m) {
   // backup
   const ub = S.config.ultimoBackup; const dias = ub ? diasEntre(ub.slice(0, 10), h) : null;
   if (dias == null || dias > 30) a.push({t: dias == null ? 'Nenhum backup exportado ainda' : `Último backup há ${dias} dias`, s: 'Os dados estão cifrados na nuvem, mas uma cópia extra é sempre bom ter.', cls: '', btn: '<button class="btn sm" data-acao="backup">Exportar</button>'});
-  for (const it of S.config.pluggy?.itens || []) { if (!it.consentExpira) continue; const d = diasEntre(h, it.consentExpira.slice(0, 10)); if (d <= 30) a.push({t: `Autorização do ${esc(it.banco || 'banco')} ${d < 0 ? 'expirou' : 'expira em ' + d + ' dia(s)'}`, s: 'Renove no Meu Pluggy para continuar recebendo os lançamentos.', cls: d < 7 ? 'red' : 'warn'}); }
-  if (S.config.pluggy?.geradoEm && diasEntre(S.config.pluggy.geradoEm.slice(0, 10), h) > 3) a.push({t: 'Sincronização com os bancos parada', s: 'Último pacote recebido em ' + fmtData(S.config.pluggy.geradoEm.slice(0, 10)) + '. Verifique o robô no GitHub.', cls: 'warn'});
   // contas fixas
   for (const f of fixasVisiveis(m)) {
     const pg = S.pagFixas[m]?.[f.id]; if (pg) continue;
@@ -830,10 +751,10 @@ function vLanc(el) {
       <span class="muted small" style="margin-left:auto">${ls.length} itens · saldo ${fmtR(tot)}</span>
     </div>
     <div class="small muted" style="margin-bottom:8px">Para cartões, o mês é o da <b>fatura</b> (competência). Trocar a categoria aqui pode criar uma regra para as próximas importações.</div>
-    ${ls.length ? `<div class="tw"><table class="t"><thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Conta</th>${S.pessoas.length > 1 ? '<th>Lançado por</th>' : ''}<th class="r">Valor</th><th></th></tr></thead><tbody>
+    ${ls.length ? `<div class="tw"><table class="t"><thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Conta</th>${pagadores().length ? '<th>Quem paga</th>' : ''}${S.pessoas.length > 1 ? '<th>Lançado por</th>' : ''}<th class="r">Valor</th><th></th></tr></thead><tbody>
     ${ls.map(l => `<tr><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}${l.privado ? ' <span class="lock" title="Privado">🔒</span>' : ''}${l.origem === 'banco' ? ' <span class="tag" title="Veio do banco (Open Finance)">banco</span>' : ''}${l.parcela ? ` <span class="tag">${l.parcela}</span>` : ''}${l.obs ? `<div class="small muted">${esc(l.obs)}</div>` : ''}</td>
       <td><select data-cat="${l.id}"><option value="">— escolher —</option>${S.categorias.map(c => `<option value="${c.id}" ${l.cat === c.id ? 'selected' : ''}>${esc(c.nome)}</option>`).join('')}</select></td>
-      <td class="small">${esc(conta(l.conta)?.nome || '')}</td>${S.pessoas.length > 1 ? `<td class="small muted">${esc(l.autor || '')}</td>` : ''}
+      <td class="small">${esc(conta(l.conta)?.nome || '')}</td>${pagadores().length ? `<td>${selQuem(l.resp, `data-quem="${l.id}"`, conta(l.conta)?.tipo === 'cartao' ? '?' : '—')}</td>` : ''}${S.pessoas.length > 1 ? `<td class="small muted">${esc(l.autor || '')}</td>` : ''}
       <td class="r ${l.valor < 0 ? '' : 'pos'}"><b>${fmtR(l.valor)}</b></td><td class="r"><button class="btn sm ghost" data-ed="${l.id}">Editar</button></td></tr>`).join('')}
     </tbody></table></div>` : '<div class="vazio">Nenhum lançamento neste mês com esses filtros.</div>'}
   </div>`;
@@ -848,6 +769,7 @@ function vLanc(el) {
     const l = S.lancamentos.find(x => x.id === s.dataset.cat); l.cat = s.value; salvar();
     if (s.value) perguntarRegra(l.desc, s.value);
   });
+  ligarQuem(el);
 }
 function perguntarRegra(desc, catId) {
   const sug = norm(desc).replace(/\b\d{1,2}\/\d{1,2}\b/g, '').replace(/[*]/g, ' ').replace(/\s\d+$/, '').trim().split(' ').slice(0, 2).join(' ');
@@ -877,11 +799,13 @@ function editarLanc(l) {
     {k: 'conta', label: 'Conta / cartão', type: 'select', options: optContas(), vazio: '— nenhuma —', half: true},
     {k: 'parcela', label: 'Parcela (ex.: 3/10)', half: true},
     ...(S.pessoas.length > 1 ? [{k: 'dono', label: 'De quem é o gasto', type: 'select', options: optPessoas(), vazio: '(segue o dono da conta)', half: true}] : []),
+    ...(pagadores().length ? [{k: 'resp', label: 'Quem paga (reembolso)', type: 'select', options: optQuem(), vazio: '— não definido —'}] : []),
     {k: 'obs', label: 'Observação'},
     CAMPO_PRIV(),
   ], {...l, tipo: tipoIni, valor: Math.abs(l.valor) || ''}, v => {
     const val = Math.abs(v.valor) * (v.tipo === 'saida' ? -1 : 1);
     const o = {...l, desc: v.desc, valor: val, data: v.data, mesRef: v.mesRef, cat: v.cat, conta: v.conta, parcela: v.parcela.trim(), obs: v.obs, dono: v.dono || '', privado: v.privado};
+    if (v.resp !== undefined && v.resp !== (l.resp || '')) { o.resp = v.resp; delete o.reemb; if (!novo) delete l.reemb; }
     if (novo) { o.id = uid(); o.origem = 'manual'; o.autor = USER.nome; S.lancamentos.push(o); } else Object.assign(l, o);
   }, {aoExcluir: novo ? null : () => { S.lancamentos = S.lancamentos.filter(x => x.id !== l.id); }});
 }
@@ -950,10 +874,17 @@ function dataPara(dStr, refMes, modo) {
   if (!yy) { const [ry, rm] = refMes.split('-').map(Number); yy = ry; if (mm > rm + (modo === 'extrato' ? 0 : 0)) yy = ry - 1; if (modo === 'extrato' && mm > rm) yy = ry - 1; }
   return yy + '-' + String(mm).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
 }
-function lerLinhas(linhas, modo, refMes) {
+/* cabeçalho de seção da fatura com o nome do portador (ex.: cartão adicional) */
+function secaoDe(linha, nomes) {
+  const l = norm(linha);
+  if (l.length > 90 || /^(SUB)?TOTAL|LANCAMENTOS NO CARTAO/.test(l)) return null;
+  const palavras = l.split(/[^A-Z0-9]+/);
+  return nomes.find(n => palavras.includes(n.chave))?.id || null;
+}
+function lerLinhas(linhas, modo, refMes, nomes = []) {
   const re = new RegExp(RE_DATA + '\\s+(.+?)\\s+' + RE_VAL + '(?=\\s|$)', 'gi');
   const reSemData = new RegExp('^\\s*([A-Za-zÀ-ú*].+?)\\s+' + RE_VAL + '(?=\\s|$)', 'i');
-  const out = []; let ultimaData = null; let totalLido = null;
+  const out = []; let ultimaData = null; let totalLido = null; let secao = null;
   for (const linha of linhas) {
     const L = linha.replace(/[−–]/g, '-').replace(/ /g, ' ');
     const tm = L.match(/TOTAL (?:DA |DESTA )?FATURA[^\d]*?(\d{1,3}(?:\.\d{3})*,\d{2})/i) || L.match(/VALOR TOTAL[^\d]*?(\d{1,3}(?:\.\d{3})*,\d{2})/i);
@@ -963,8 +894,9 @@ function lerLinhas(linhas, modo, refMes) {
       const data = dataPara(m[1], refMes, modo); if (!data) continue;
       const desc = m[2].replace(/\s{2,}/g, ' ').trim();
       if (IGNORAR.test(desc) || desc.length < 2) { ultimaData = data; achou = true; continue; }
-      out.push(montarItem(data, desc, m[3], m[4], m[5], m[6], modo)); ultimaData = data; achou = true;
+      out.push({...montarItem(data, desc, m[3], m[4], m[5], m[6], modo), secao}); ultimaData = data; achou = true;
     }
+    if (!achou && modo === 'fatura') secao = secaoDe(L, nomes) || secao;
     if (!achou && modo === 'extrato' && ultimaData) {
       const s = L.match(reSemData);
       if (s && !IGNORAR.test(s[1]) && s[1].length > 2) out.push(montarItem(ultimaData, s[1].replace(/\s{2,}/g, ' ').trim(), s[2], s[3], s[4], s[5], modo, true));
@@ -995,30 +927,56 @@ function lerOFX(txt, modo) {
   }
   return out;
 }
-function lerCSV(txt, modo) {
-  const linhas = txt.replace(/^﻿/, '').split(/\r?\n/).filter(l => l.trim());
-  if (linhas.length < 2) return [];
-  const sep = (linhas[0].match(/;/g) || []).length > (linhas[0].match(/,/g) || []).length ? ';' : ',';
-  const split = l => { const r = []; let cur = '', q = false; for (const ch of l) { if (ch === '"') q = !q; else if (ch === sep && !q) { r.push(cur); cur = ''; } else cur += ch; } r.push(cur); return r.map(x => x.trim()); };
-  const cab = split(linhas[0]).map(norm);
-  const idx = re => cab.findIndex(c => re.test(c));
-  let iD = idx(/^DATA|^DATE/), iV = idx(/VALOR|AMOUNT|QUANTIA/), iT = idx(/DESCRI|TITLE|HISTORICO|ESTABELEC|LANCAMENTO/);
+function lerCSV(txt, modo, nomes = []) {
+  const linhas = txt.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
+  const separar = (l, sep) => { const r = []; let cur = '', q = false; for (const ch of l) { if (ch === '"') q = !q; else if (ch === sep && !q) { r.push(cur); cur = ''; } else cur += ch; } r.push(cur); return r.map(x => x.trim()); };
+  // o cabeçalho nem sempre é a 1ª linha (vários bancos põem dados da conta antes)
+  let hi = -1, sep = ',', cab = [];
+  for (let i = 0; i < Math.min(linhas.length, 30) && hi < 0; i++) {
+    for (const x of [';', '\t', ',']) {
+      const c = separar(linhas[i], x).map(norm);
+      if (c.some(v => /^(DATA|DATE)/.test(v)) && c.some(v => /VALOR|AMOUNT|QUANTIA|CREDITO|DEBITO/.test(v))) { hi = i; sep = x; cab = c; break; }
+    }
+  }
+  if (hi < 0) return [];
+  const idx = (re, nao) => cab.findIndex(c => re.test(c) && !(nao && nao.test(c)));
+  const iD = idx(/^(DATA|DATE)/);
+  let iV = idx(/(VALOR|AMOUNT|QUANTIA).*R\$/);
+  if (iV < 0) iV = idx(/VALOR|AMOUNT|QUANTIA/, /SALDO|US\$|DOLAR|COTACAO/);
+  const iCred = idx(/^CREDITO/), iDeb = idx(/^DEBITO/), iT = idx(/DESCRI|TITLE|HISTORICO|ESTABELEC|LANCAMENTO/, /^DATA/);
+  const iP = idx(/PORTADOR|TITULAR|NOME NO CARTAO/), iParc = idx(/PARCELA/, /VALOR/);
+  const numero = vs => /,\d{1,2}\D*$/.test(vs) || (vs.includes(',') && sep === ';') ? parseBR(vs) : parseFloat(vs.replace(/[R$\s]/g, '').replace(/,/g, ''));
   const out = [];
-  for (const l of linhas.slice(1)) {
-    const c = split(l); if (iD < 0 || iV < 0) continue;
-    let d = c[iD]; let data = null;
+  for (const l of linhas.slice(hi + 1)) {
+    const c = separar(l, sep);
+    const d = c[iD] || ''; let data = null;
     if (/^\d{4}-\d{2}-\d{2}/.test(d)) data = d.slice(0, 10); else { const m = d.match(/^(\d{2})\/(\d{2})\/(\d{2,4})/); if (m) data = (m[3].length === 2 ? '20' + m[3] : m[3]) + '-' + m[2] + '-' + m[1]; }
     if (!data) continue;
-    let vs = c[iV]; let v = /,\d{2}$/.test(vs) || vs.includes(',') && sep === ';' ? parseBR(vs) : parseFloat(vs);
+    let v;
+    if (iV >= 0) v = numero(c[iV] || '');
+    else { const cr = numero(c[iCred] || ''), db = numero(c[iDeb] || ''); v = cr ? Math.abs(cr) : db ? -Math.abs(db) : NaN; }
     if (isNaN(v)) continue;
-    const desc = iT >= 0 ? c[iT] : c.filter((x, i) => i !== iD && i !== iV).sort((a, b) => b.length - a.length)[0];
-    if (modo === 'fatura') v = -v; // CSV de cartão (ex. Nubank): positivo = compra
-    const pm = (desc || '').match(/\b(\d{1,2})\/(\d{1,2})\b/); let parcela = ''; if (pm && +pm[2] >= 2 && +pm[1] <= +pm[2] && +pm[2] <= 48) parcela = (+pm[1]) + '/' + (+pm[2]);
-    out.push({data, desc: desc || '', valor: v, parcela});
+    const desc = (iT >= 0 ? c[iT] : c.filter((x, i) => i !== iD && i !== iV).sort((a, b) => b.length - a.length)[0]) || '';
+    if (/^(SALDO|TOTAL)\b/.test(norm(desc))) continue;
+    const pm = ((iParc >= 0 && c[iParc] || '').replace(/\s*de\s*/i, '/') + ' ' + desc).match(/\b(\d{1,2})\/(\d{1,2})\b/); let parcela = ''; if (pm && +pm[2] >= 2 && +pm[1] <= +pm[2] && +pm[2] <= 48) parcela = (+pm[1]) + '/' + (+pm[2]);
+    out.push({data, desc, valor: v, parcela, secao: iP >= 0 ? secaoDe(c[iP] || '', nomes) : null});
   }
+  // cartão: cada banco usa um sinal; a maioria das linhas são compras, que aqui são negativas
+  if (modo === 'fatura' && iV >= 0 && out.filter(i => i.valor > 0).length >= out.filter(i => i.valor < 0).length) out.forEach(i => i.valor = -i.valor);
   return out;
 }
-const chaveDup = (contaId, l) => contaId + '|' + l.data + '|' + Math.abs(l.valor).toFixed(2) + '|' + norm(l.desc).slice(0, 18);
+// a parcela entra na chave: a 2/10 tem a mesma data e valor da 1/10, mas é outra cobrança
+const chaveDup = (contaId, l) => contaId + '|' + l.data + '|' + Math.abs(l.valor).toFixed(2) + '|' + norm(l.desc).slice(0, 18) + '|' + (l.parcela || '');
+/* cobre CPF, número de cartão, agência e conta que apareçam no extrato */
+const mascarar = s => String(s || '')
+  .replace(/(?:\d{3}|[*•X]{3})\.(?:\d{3}|[*•X]{3})\.(?:\d{3}|[*•X]{3})-(?:\d{2}|[*•X]{2})/g, '***')
+  .replace(/(?:(?:\d{4}|[*•X]{4})[ .-]?){3}\d{4}\b/g, '****')
+  .replace(/(^|[^\p{L}])(AG[EÊ]NCIA|AG|C\/C|CC|CONTA CORRENTE|CONTA|FINAL)(\.?\s*:?\s*)\d(?:[\d.-]*[\dX])?/giu, '$1$2$3***')
+  .replace(/\b\d{11,}\b/g, '***');
+async function lerTexto(file) {
+  const b = await file.arrayBuffer();
+  try { return new TextDecoder('utf-8', {fatal: true}).decode(b); } catch (e) { return new TextDecoder('windows-1252').decode(b); }
+}
 
 let IMP = null; // estado da importação em andamento
 function vImportar(el) {
@@ -1074,15 +1032,17 @@ function vImportar(el) {
       if (nome.endsWith('.pdf')) {
         const pags = await textoPdf(await file.arrayBuffer());
         const linhas = pags.flat(); texto = linhas.join('\n');
-        const r = lerLinhas(linhas, tipo, tipo === 'fatura' ? ref : mesAtual()); itens = r.itens; totalLido = r.totalLido;
+        const nomes = nomesPortadores();
+        const r = lerLinhas(linhas, tipo, tipo === 'fatura' ? ref : mesAtual(), nomes); itens = r.itens; totalLido = r.totalLido;
         if (tipo === 'extrato') { // recalcula ano com base na maior data encontrada
           const mx = itens.map(i => i.data.slice(0, 7)).sort().pop(); if (mx) { const r2 = lerLinhas(linhas, tipo, mx > mesAtual() ? mesAtual() : mx); itens = r2.itens; }
         }
       } else {
-        const txt = await file.text(); texto = txt.slice(0, 20000);
-        itens = /<OFX>|OFXHEADER/i.test(txt) ? lerOFX(txt, tipo) : lerCSV(txt, tipo);
+        const txt = await lerTexto(file); texto = txt.slice(0, 20000);
+        itens = /<OFX>|OFXHEADER/i.test(txt) ? lerOFX(txt, tipo) : lerCSV(txt, tipo, nomesPortadores());
       }
       if (!itens.length) { err.style.color = ''; err.innerHTML = 'Não encontrei lançamentos neste arquivo. Se for PDF escaneado (imagem), use o OFX/CSV do banco. <a href="#" id="vtx">Ver texto extraído</a>'; const v = el.querySelector('#vtx'); if (v) v.onclick = ev => { ev.preventDefault(); modal(`<h3>Texto extraído</h3><div class="filete"></div><div class="pre">${esc(texto.slice(0, 15000)) || '(nenhum texto — provavelmente é imagem)'}</div><div class="acts"><button class="btn" id="fx">Fechar</button></div>`, {lg: true}).querySelector('#fx').onclick = fecharModal; }; return; }
+      itens.forEach(i => i.desc = mascarar(i.desc)); texto = mascarar(texto);
       const existentes = new Set(S.lancamentos.filter(l => l.conta === contaId).map(l => chaveDup(contaId, l)));
       // (lançamentos que vieram do banco também contam como existentes)
       const fitids = new Set(S.lancamentos.filter(l => l.fitid).map(l => l.fitid));
@@ -1090,11 +1050,14 @@ function vImportar(el) {
       itens = itens.map(i => {
         const mesRef = tipo === 'fatura' ? ref : i.data.slice(0, 7);
         const k = chaveDup(contaId, i); let dup = existentes.has(k) || (i.fitid && fitids.has(i.fitid));
-        const k2 = k + '|' + (i.parcela || ''); const repetidoNoArquivo = vistos.has(k2); vistos.add(k2);
+        const repetidoNoArquivo = vistos.has(k); vistos.add(k);
         let catId = aplicarRegras(i.desc);
         // possível duplicata de conta fixa já marcada como paga manualmente
         let dupFixa = !dup && S.lancamentos.some(l => l.origem === 'fixa' && l.mesRef === mesRef && Math.abs(Math.abs(l.valor) - Math.abs(i.valor)) < 0.01);
-        return {...i, id: uid(), mesRef, cat: catId, sel: !dup && !dupFixa, dup, dupFixa, repetidoNoArquivo};
+        // quem paga: a seção do cartão adicional vale mais que a regra do estabelecimento
+        const doAdicional = i.secao && i.secao !== 'eu' ? i.secao : '';
+        const resp = doAdicional || regraQuem(i.desc) || (cat(catId).tipo === 'neutro' ? 'eu' : '');
+        return {...i, id: uid(), mesRef, cat: catId, resp, doAdicional: !!doAdicional, sel: !dup && !dupFixa, dup, dupFixa, repetidoNoArquivo};
       });
       IMP = {itens, contaId, tipo, ref, totalLido, arquivo: file.name, texto};
       render();
@@ -1108,6 +1071,8 @@ function vRevisao(el) {
   const I = IMP; const c = conta(I.contaId);
   const somaSel = () => I.itens.filter(i => i.sel).reduce((s, i) => s + i.valor, 0);
   const comprasSel = () => -I.itens.filter(i => i.sel && i.valor < 0).reduce((s, i) => s + i.valor, 0);
+  const perguntar = i => I.tipo === 'fatura' && pagadores().length && i.sel && !i.resp;
+  const semDono = I.itens.filter(perguntar).length;
   el.innerHTML = topo('Revisar importação', {pessoa: false, extra: '<button class="btn" id="bcanc">Cancelar</button><button class="btn red" id="bimp">Importar selecionados</button>'}) + `
   <div class="grid g4">
     <div class="card kpi"><div class="lb">Arquivo</div><div class="v" style="font-size:15px;word-break:break-all">${esc(I.arquivo)}</div><div class="s">${esc(c?.nome || '')} · ${I.tipo === 'fatura' ? 'fatura de ' + nomeMes(I.ref) : 'extrato'}</div></div>
@@ -1115,14 +1080,17 @@ function vRevisao(el) {
     <div class="card kpi"><div class="lb">${I.tipo === 'fatura' ? 'Compras selecionadas' : 'Saldo do selecionado'}</div><div class="v" id="ksoma"></div><div class="s" id="kdif"></div></div>
     <div class="card kpi"><div class="lb">Total lido no PDF</div><div class="v">${I.totalLido != null ? fmtR(I.totalLido) : '·'}</div><div class="s">${I.totalLido != null ? 'confira com a soma ao lado' : 'não identificado'}</div></div>
   </div>
+  ${I.tipo === 'fatura' && !pagadores().length ? '<div class="alert warn" style="margin-top:16px"><div class="tx"><b>Para separar as compras, cadastre quem reembolsa</b><span class="small muted">Cancele, abra “Reembolsos” e adicione os nomes. Depois importe de novo.</span></div></div>' : ''}
+  ${semDono ? `<div class="alert warn" style="margin-top:16px"><div class="tx"><b>${semDono} compra(s) de estabelecimento novo: quem paga?</b><span class="small muted">Escolha na coluna “Quem paga”. A resposta vira regra e não será perguntada de novo.</span></div><button class="btn sm" id="bmeus">As demais são de ${esc(titular().nome)}</button></div>` : ''}
   <div class="card" style="margin-top:16px">
     <div class="ctrl" style="margin-bottom:10px"><button class="btn sm" id="ball">Marcar todos</button><button class="btn sm" id="bnone">Desmarcar todos</button><span class="small muted">Clique no valor para inverter o sinal (entrada ↔ saída). <span class="tag warn">?</span> = sinal deduzido pelo texto, confira.</span><a href="#" id="vtx" class="small" style="margin-left:auto">Ver texto extraído</a></div>
-    <div class="tw"><table class="t"><thead><tr><th></th><th>Data</th><th>Descrição</th><th>Parcela</th><th>Categoria</th><th class="r">Valor</th><th>Situação</th></tr></thead><tbody>
+    <div class="tw"><table class="t"><thead><tr><th></th><th>Data</th><th>Descrição</th><th>Parcela</th><th>Categoria</th>${pagadores().length ? '<th>Quem paga</th>' : ''}<th class="r">Valor</th><th>Situação</th></tr></thead><tbody>
     ${I.itens.map(i => `<tr data-id="${i.id}" style="${i.sel ? '' : 'opacity:.55'}"><td><input type="checkbox" data-sel ${i.sel ? 'checked' : ''}></td>
       <td><input class="in" type="date" data-data value="${i.data}" style="padding:3px 6px;width:140px"></td>
       <td><input class="in" data-desc value="${esc(i.desc)}" style="padding:3px 6px;min-width:240px"></td>
       <td class="small">${esc(i.parcela || '')}</td>
       <td><select data-cat><option value="">— escolher —</option>${S.categorias.map(cc => `<option value="${cc.id}" ${i.cat === cc.id ? 'selected' : ''}>${esc(cc.nome)}</option>`).join('')}</select></td>
+      ${pagadores().length ? `<td>${selQuem(i.resp, 'data-resp', I.tipo === 'fatura' ? '? escolher' : '—')}</td>` : ''}
       <td class="r"><button class="btn sm ghost ${i.valor < 0 ? '' : 'pos'}" data-sinal style="font-weight:700">${fmtR(i.valor)}</button>${i.incerto ? ' <span class="tag warn" title="Sinal deduzido pelo texto">?</span>' : ''}</td>
       <td>${i.dup ? '<span class="tag red">já importado</span>' : i.dupFixa ? '<span class="tag warn">conta fixa já paga?</span>' : i.repetidoNoArquivo ? '<span class="tag warn">repetido no arquivo</span>' : '<span class="tag ok">novo</span>'}</td></tr>`).join('')}
     </tbody></table></div>
@@ -1137,7 +1105,7 @@ function vRevisao(el) {
   const item = tr => I.itens.find(i => i.id === tr.dataset.id);
   el.querySelectorAll('tr[data-id]').forEach(tr => {
     const it = item(tr);
-    tr.querySelector('[data-sel]').onchange = e => { it.sel = e.target.checked; tr.style.opacity = it.sel ? '' : '.55'; upd(); };
+    tr.querySelector('[data-sel]').onchange = e => { it.sel = e.target.checked; tr.style.opacity = it.sel ? '' : '.55'; render(); };
     tr.querySelector('[data-data]').onchange = e => { it.data = e.target.value; if (I.tipo !== 'fatura') it.mesRef = it.data.slice(0, 7); };
     tr.querySelector('[data-desc]').onchange = e => { it.desc = e.target.value; };
     tr.querySelector('[data-cat]').onchange = e => {
@@ -1148,20 +1116,147 @@ function vRevisao(el) {
       if (it.cat && !I.regrasPend) I.regrasPend = {}; if (it.cat) I.regrasPend[base] = it.cat;
       if (n) { toast(`${n} item(ns) parecido(s) também classificado(s)`); render(); }
     };
+    const sr = tr.querySelector('[data-resp]');
+    if (sr) sr.onchange = e => {
+      it.resp = e.target.value;
+      if (!it.doAdicional && it.resp) {
+        const k = chaveEstab(it.desc); (I.regrasQuem = I.regrasQuem || {})[k] = it.resp;
+        for (const o of I.itens) if (!o.doAdicional && chaveEstab(o.desc) === k) o.resp = it.resp;
+      }
+      render();
+    };
     tr.querySelector('[data-sinal]').onclick = e => { it.valor = -it.valor; it.incerto = false; render(); };
   });
+  const bm = el.querySelector('#bmeus');
+  if (bm) bm.onclick = () => { I.regrasQuem = I.regrasQuem || {}; I.itens.filter(perguntar).forEach(i => { i.resp = 'eu'; I.regrasQuem[chaveEstab(i.desc)] = 'eu'; }); render(); };
   el.querySelector('#ball').onclick = () => { I.itens.forEach(i => i.sel = true); render(); };
   el.querySelector('#bnone').onclick = () => { I.itens.forEach(i => i.sel = false); render(); };
   el.querySelector('#bcanc').onclick = () => { IMP = null; render(); };
   el.querySelector('#vtx').onclick = e => { e.preventDefault(); modal(`<h3>Texto extraído do arquivo</h3><div class="small muted">Útil para conferir se algum item ficou de fora.</div><div class="filete"></div><div class="pre">${esc(I.texto.slice(0, 30000))}</div><div class="acts"><button class="btn" id="fx">Fechar</button></div>`, {lg: true}).querySelector('#fx').onclick = fecharModal; };
   el.querySelector('#bimp').onclick = () => {
     const sel = I.itens.filter(i => i.sel); if (!sel.length) return toast('Nenhum item selecionado.');
-    for (const i of sel) S.lancamentos.push({id: uid(), data: i.data, mesRef: i.mesRef, desc: i.desc, valor: Math.round(i.valor * 100) / 100, cat: i.cat, conta: I.contaId, parcela: i.parcela, origem: 'importado', fitid: i.fitid || undefined, autor: USER.nome});
+    const falta = I.itens.filter(perguntar).length;
+    if (falta && !confirm(`${falta} compra(s) sem definir quem paga. Importar assim mesmo? Elas ficam pendentes na tela Reembolsos.`)) return;
+    for (const [termo, quem] of Object.entries(I.regrasQuem || {})) guardarRegraQuem(termo, quem);
+    for (const i of sel) S.lancamentos.push({id: uid(), data: i.data, mesRef: i.mesRef, desc: i.desc, valor: Math.round(i.valor * 100) / 100, cat: i.cat, conta: I.contaId, parcela: i.parcela, origem: 'importado', fitid: i.fitid || undefined, resp: i.resp || '', autor: USER.nome});
     // regras aprendidas na revisão
     let nr = 0; for (const [termo, cid] of Object.entries(I.regrasPend || {})) if (termo.length >= 3 && !S.regras.some(r => norm(r.termo) === termo)) { S.regras.push({id: uid(), termo, cat: cid}); nr++; }
     salvar(true); const n = sel.length, ref = sel[0].mesRef; IMP = null; ui.mes = ref; ui.view = 'lancamentos'; ui.filtro = {conta: I.contaId};
     toast(`${n} lançamento(s) importado(s)` + (nr ? ` · ${nr} regra(s) de categoria criada(s)` : '')); render();
   };
+}
+
+/* =====================================================================
+   REEMBOLSOS
+   Titular do cartão = 1ª pessoa do cofre ('eu'). Reembolsam: as demais pessoas
+   e os nomes extras (ex.: uma empresa). Nada disso fica no código: tudo cifrado.
+   ===================================================================== */
+const cfgReemb = () => { const r = S.config.reemb = S.config.reemb || {}; r.extras = r.extras || []; r.regras = r.regras || []; return r; };
+const titular = () => S.pessoas[0] || {id: '', nome: 'Eu'};
+const pagadores = () => [...S.pessoas.slice(1).map(p => ({id: p.id, nome: p.nome})), ...cfgReemb().extras];
+const optQuem = () => [['eu', titular().nome], ...pagadores().map(p => [p.id, p.nome])];
+const selQuem = (v, attr, vazio) => `<select ${attr}><option value="">${esc(vazio)}</option>${optQuem().map(([a, b]) => `<option value="${a}" ${v === a ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select>`;
+const nomesPortadores = () => [{id: 'eu', nome: titular().nome}, ...pagadores()].map(p => ({id: p.id, chave: norm(p.nome).split(' ')[0]})).filter(n => n.chave.length >= 3);
+const chaveEstab = desc => norm(desc).replace(/\b(PARC(ELA)?\.?\s*)?\d{1,2}\s?\/\s?\d{1,2}\b/g, '').replace(/\s+/g, ' ').replace(/[\s*#.-]+\d*$/, '').trim();
+function regraQuem(desc) {
+  const d = chaveEstab(desc); const validos = new Set(optQuem().map(o => o[0]));
+  // o termo mais longo ganha: permite uma exceção dentro de uma regra geral
+  const r = [...cfgReemb().regras].sort((a, b) => b.termo.length - a.termo.length).find(r => validos.has(r.quem) && d.includes(norm(r.termo)));
+  return r ? r.quem : '';
+}
+function guardarRegraQuem(termo, quem) {
+  if (norm(termo).length < 3) return;
+  const c = cfgReemb(); c.regras = c.regras.filter(r => norm(r.termo) !== norm(termo)); c.regras.push({id: uid(), termo: norm(termo), quem});
+}
+function definirQuem(l, quem) {
+  if ((l.resp || '') === quem) return;
+  l.resp = quem; delete l.reemb;
+}
+function ligarQuem(el) {
+  el.querySelectorAll('[data-quem]').forEach(s => s.onchange = () => {
+    const l = S.lancamentos.find(x => x.id === s.dataset.quem); definirQuem(l, s.value);
+    let n = 0;
+    if (s.value && conta(l.conta)?.tipo === 'cartao') {
+      const k = chaveEstab(l.desc); guardarRegraQuem(k, s.value);
+      for (const o of S.lancamentos) if (o !== l && !o.resp && conta(o.conta)?.tipo === 'cartao' && chaveEstab(o.desc) === k) { o.resp = s.value; n++; }
+    }
+    salvar(); if (n) toast(`${n} compra(s) do mesmo estabelecimento também marcada(s)`); render();
+  });
+}
+const somaGasto = ls => Math.round(ls.reduce((s, l) => s - l.valor, 0) * 100) / 100;
+function resumoReembolso(m) {
+  const doMes = S.lancamentos.filter(l => l.mesRef === m && cat(l.cat).tipo !== 'neutro').sort((a, b) => a.data.localeCompare(b.data));
+  const cartao = doMes.filter(l => conta(l.conta)?.tipo === 'cartao');
+  return {
+    pessoas: pagadores().map(p => {
+      const itens = doMes.filter(l => l.resp === p.id), ant = S.lancamentos.filter(l => l.resp === p.id && l.mesRef < m && !l.reemb && cat(l.cat).tipo !== 'neutro');
+      return {...p, itens, total: somaGasto(itens), recebido: somaGasto(itens.filter(l => l.reemb)), ant, totalAnt: somaGasto(ant)};
+    }),
+    meus: somaGasto(cartao.filter(l => l.resp === 'eu')),
+    semDono: cartao.filter(l => !l.resp),
+  };
+}
+// texto iniciado por = + - @ seria lido como fórmula pela planilha
+const celula = v => { let t = String(v ?? ''); if (/^[=+\-@\t]/.test(t)) t = "'" + t; return /[;"\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+const numCsv = v => v.toFixed(2).replace('.', ',');
+function csvReembolso(m) {
+  const r = resumoReembolso(m); const linhas = [['Mês', 'Pessoa', 'Total'].join(';')];
+  for (const p of r.pessoas) linhas.push([nomeMes(m), celula(p.nome), numCsv(p.total)].join(';'));
+  linhas.push([nomeMes(m), celula(titular().nome), numCsv(r.meus)].join(';'));
+  linhas.push('', ['Pessoa', 'Data', 'Descrição', 'Cartão/conta', 'Parcela', 'Valor', 'Reembolsado em'].join(';'));
+  for (const p of r.pessoas) for (const l of p.itens) linhas.push([celula(p.nome), fmtData(l.data), celula(l.desc), celula(conta(l.conta)?.nome || ''), l.parcela ? `${l.parcela.replace('/', ' de ')}` : '', numCsv(-l.valor), l.reemb ? fmtData(l.reemb.em) : ''].join(';'));
+  return '\uFEFF' + linhas.join('\r\n');
+}
+function vReembolsos(el) {
+  const m = ui.mes, r = resumoReembolso(m), c = cfgReemb();
+  const linha = l => `<tr><td><input type="checkbox" data-pago="${l.id}" ${l.reemb ? 'checked' : ''} title="Reembolsado"></td><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}${l.parcela ? ` <span class="tag">${l.parcela}</span>` : ''}<div class="small muted">${esc(conta(l.conta)?.nome || 'sem conta')}${l.reemb ? ' · reembolsado em ' + fmtData(l.reemb.em) : ''}</div></td><td>${selQuem(l.resp, `data-quem="${l.id}"`, '?')}</td><td class="r"><b>${fmtR(-l.valor)}</b></td></tr>`;
+  el.innerHTML = topo('Reembolsos', {mes: true, pessoa: false, extra: '<button class="btn" id="bcop">Copiar totais</button><button class="btn" id="bcsv">Baixar CSV</button><button class="btn pri" id="bpg">+ Quem reembolsa</button>'}) + `
+  ${r.pessoas.length ? `<div class="grid g3">${r.pessoas.map(p => `<div class="card kpi"><div class="lb">A receber de ${esc(p.nome)}</div><div class="v">${fmtR(p.total - p.recebido)}</div><div class="s">total do mês ${fmtR(p.total)} · recebido ${fmtR(p.recebido)}${p.ant.length ? `<br><a href="#" data-mes="${p.ant.map(l => l.mesRef).sort()[0]}" class="neg">pendente de meses anteriores: ${fmtR(p.totalAnt)}</a>` : ''}</div></div>`).join('')}
+    <div class="card kpi"><div class="lb">Cartões de ${esc(titular().nome)}</div><div class="v">${fmtR(r.meus)}</div><div class="s">fica por sua conta</div></div></div>`
+    : '<div class="card"><div class="vazio">Cadastre em “+ Quem reembolsa” os nomes que devolvem dinheiro a você.</div></div>'}
+  ${r.pessoas.length && r.semDono.length ? `<div class="card" style="margin-top:16px"><h3>Sem definir quem paga (${r.semDono.length})</h3><div class="tw"><table class="t"><tbody>${r.semDono.map(l => `<tr><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}</td><td>${selQuem('', `data-quem="${l.id}"`, '? escolher')}</td><td class="r"><b>${fmtR(-l.valor)}</b></td></tr>`).join('')}</tbody></table></div></div>` : ''}
+  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.some(l => !l.reemb) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
+    ${p.itens.length ? `<div class="tw"><table class="t"><thead><tr><th>Pago</th><th>Data</th><th>Compra</th><th>Quem paga</th><th class="r">Valor</th></tr></thead><tbody>${p.itens.map(linha).join('')}<tr class="tot"><td></td><td></td><td>Total</td><td></td><td class="r">${fmtR(p.total)}</td></tr></tbody></table></div>` : '<div class="vazio">Nada neste mês.</div>'}</div>`).join('')}
+  <div class="grid g2" style="margin-top:16px">
+    <div class="card"><h3>Regras de quem paga <span class="x"><button class="btn sm" id="bnrq">+ Nova</button></span></h3>
+      <div class="small muted" style="margin-bottom:8px">Se o nome do estabelecimento contém o termo. O termo mais longo ganha, então dá para criar exceções (ex.: um seguro específico).</div>
+      ${c.regras.length && r.pessoas.length ? `<div class="tw" style="max-height:420px"><table class="t"><tbody>${[...c.regras].sort((a, b) => a.termo.localeCompare(b.termo)).map(g => `<tr><td><code>${esc(g.termo)}</code></td><td class="small">${esc(optQuem().find(o => o[0] === g.quem)?.[1] || '—')}</td><td class="r"><button class="btn sm ghost" data-rq="${g.id}">Editar</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="vazio">As regras surgem conforme você responde na importação.</div>'}</div>
+    <div class="card"><h3>Quem reembolsa</h3><div class="list">${S.pessoas.slice(1).map(p => `<div class="it"><div class="grow">${esc(p.nome)}</div><span class="small muted">pessoa da família</span></div>`).join('')}${c.extras.map(p => `<div class="it"><div class="grow">${esc(p.nome)}</div><button class="btn sm ghost" data-xp="${p.id}">Editar</button></div>`).join('') || (S.pessoas.length > 1 ? '' : '<div class="vazio">Ninguém ainda.</div>')}</div></div>
+  </div>`;
+  ligarTopo(el); ligarQuem(el);
+  const marcar = (l, sim) => { if (sim) l.reemb = {em: hoje(), por: USER.nome}; else delete l.reemb; };
+  el.querySelectorAll('[data-pago]').forEach(b => b.onchange = () => { marcar(S.lancamentos.find(l => l.id === b.dataset.pago), b.checked); salvar(); render(); });
+  el.querySelectorAll('[data-todos]').forEach(b => b.onclick = () => { r.pessoas.find(p => p.id === b.dataset.todos).itens.filter(l => !l.reemb).forEach(l => marcar(l, true)); salvar(); render(); });
+  el.querySelectorAll('[data-mes]').forEach(a => a.onclick = e => { e.preventDefault(); ui.mes = a.dataset.mes; render(); });
+  el.querySelector('#bpg').onclick = () => editarPagador();
+  el.querySelectorAll('[data-xp]').forEach(b => b.onclick = () => editarPagador(c.extras.find(p => p.id === b.dataset.xp)));
+  el.querySelector('#bnrq').onclick = () => editarRegraQuem();
+  el.querySelectorAll('[data-rq]').forEach(b => b.onclick = () => editarRegraQuem(c.regras.find(g => g.id === b.dataset.rq)));
+  el.querySelector('#bcop').onclick = () => {
+    const txt = [nomeMes(m), ...r.pessoas.map(p => `${p.nome}\t${fmtR(p.total)}`), `${titular().nome}\t${fmtR(r.meus)}`].join('\n');
+    navigator.clipboard.writeText(txt).then(() => toast('Totais copiados'), () => toast('Não consegui copiar.'));
+  };
+  el.querySelector('#bcsv').onclick = () => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csvReembolso(m)], {type: 'text/csv;charset=utf-8'})); a.download = `reembolsos_${m}.csv`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  };
+}
+function editarPagador(p) {
+  const novo = !p; p = p || {};
+  formModal(novo ? 'Quem reembolsa' : 'Editar', [{k: 'nome', label: 'Nome', req: true, help: 'Pessoa ou empresa. Use o nome como aparece na fatura.'}], p,
+  v => { p.nome = v.nome; if (novo) { p.id = uid(); cfgReemb().extras.push(p); } },
+  {aoExcluir: novo ? null : () => {
+    if (S.lancamentos.some(l => l.resp === p.id)) return toast('Há compras marcadas com este nome. Troque-as antes de excluir.', 5000);
+    const c = cfgReemb(); c.extras = c.extras.filter(x => x.id !== p.id); c.regras = c.regras.filter(g => g.quem !== p.id);
+  }});
+}
+function editarRegraQuem(g) {
+  const novo = !g; g = g || {};
+  formModal(novo ? 'Nova regra' : 'Editar regra', [
+    {k: 'termo', label: 'Se o estabelecimento contiver', req: true, help: 'Pelo menos 3 letras.'},
+    {k: 'quem', label: 'Quem paga', type: 'select', options: optQuem(), req: true},
+  ], g, v => { if (norm(v.termo).length < 3) { toast('Use pelo menos 3 letras.'); return false; } const c = cfgReemb(); if (!novo) c.regras = c.regras.filter(x => x.id !== g.id); guardarRegraQuem(v.termo, v.quem); },
+  {aoExcluir: novo ? null : () => { const c = cfgReemb(); c.regras = c.regras.filter(x => x.id !== g.id); }});
 }
 
 /* =====================================================================
@@ -1280,7 +1375,7 @@ function vContas(el) {
     const ls = S.lancamentos.filter(l => l.conta === c.id && l.mesRef === m);
     const tot = -ls.filter(l => cat(l.cat).tipo !== 'neutro').reduce((s, l) => s + l.valor, 0);
     const prog = S.milhas.find(p => p.id === c.programa);
-    return `<div class="card"><h3>${c.tipo === 'cartao' ? '▭' : '⌂'} ${esc(c.nome)}${c.privado ? ' 🔒' : ''}${c.origem === 'openfinance' || Object.values(S.config.mapaPluggy || {}).includes(c.id) ? ' <span class="tag ok">conectado</span>' : ''} <span class="x"><button class="btn sm ghost" data-ed="${c.id}">Editar</button></span></h3>
+    return `<div class="card"><h3>${c.tipo === 'cartao' ? '▭' : '⌂'} ${esc(c.nome)}${c.privado ? ' 🔒' : ''} <span class="x"><button class="btn sm ghost" data-ed="${c.id}">Editar</button></span></h3>
       <div class="small muted">${esc(c.banco || '')}${c.final ? ' · final ' + esc(c.final) : ''}${S.pessoas.length > 1 ? ' · ' + esc(nomePessoa(c.dono)) : ''}</div>
       ${c.tipo === 'cartao' ? `<div class="kpi" style="margin-top:10px"><div class="lb">Fatura de ${nomeMes(m)}</div><div class="v">${fmtR(tot)}</div><div class="s">fecha dia ${c.fechamento || '·'} · vence dia ${c.vencimento || '·'} · ${ls.length} itens</div></div>
         ${c.limite ? `<div class="bar" style="margin-top:8px"><i class="${tot / c.limite > 0.8 ? 'red' : ''}" style="width:${Math.min(100, tot / c.limite * 100)}%"></i></div><div class="small muted">${fmtPct(tot / c.limite)} do limite de ${fmtR(c.limite)}</div>` : ''}
@@ -1490,10 +1585,6 @@ async function vConfig(el) {
     </div>
   </div>
   <div class="grid g2" style="margin-top:16px">
-    <div class="card"><h3>Sincronização com os bancos (Open Finance)</h3><div id="syncst" class="small muted">Carregando…</div>
-      ${Object.keys(S.config.mapaPluggy || {}).length ? `<h3 style="margin-top:16px">Contas conectadas</h3><table class="t"><tbody>${Object.entries(S.config.mapaPluggy).map(([pid, cid]) => `<tr><td>${esc(conta(cid)?.nome || '(removida)')}</td><td class="small muted">${esc(conta(cid)?.banco || '')}</td><td class="r small">${conta(cid)?.saldoBanco ? fmtR(conta(cid).saldoBanco.valor) : ''}</td></tr>`).join('')}</tbody></table>` : ''}
-      ${(S.config.pluggy?.itens || []).length ? `<h3 style="margin-top:16px">Autorizações</h3>${S.config.pluggy.itens.map(i => { const d = i.consentExpira ? diasEntre(hoje(), i.consentExpira.slice(0, 10)) : null; return `<div class="it" style="display:flex;gap:8px;padding:4px 0"><span class="grow">${esc(i.banco || i.id)}</span><span class="tag ${i.status === 'UPDATED' ? 'ok' : 'warn'}">${esc(i.status || '')}</span>${d != null ? `<span class="tag ${d < 30 ? 'red' : ''}">expira ${fmtData(i.consentExpira.slice(0, 10))}</span>` : ''}</div>`; }).join('')}` : ''}
-    </div>
     <div class="card"><h3>Backup</h3>
       <p class="small">Os dados ficam cifrados no Firebase. Mesmo assim, exporte um backup de vez em quando (ele também abre no Portafoglio offline). Itens marcados como privados não entram no backup.</p>
       <div class="ctrl"><button class="btn pri" id="bexp">Exportar backup cifrado</button></div>
@@ -1507,7 +1598,7 @@ async function vConfig(el) {
       ${S.categorias.map(c => `<tr><td><span class="dot" style="background:${c.cor}"></span>${esc(c.nome)}</td><td class="small">${c.tipo}</td><td class="r">${c.limite ? fmtR(c.limite) : '·'}</td><td class="r"><button class="btn sm ghost" data-ec="${c.id}">Editar</button></td></tr>`).join('')}</tbody></table>
     </div>
     <div class="card"><h3>Regras de categorização <span class="x"><button class="btn sm" id="bnr">+ Nova</button></span></h3>
-      <div class="small muted" style="margin-bottom:8px">Se a descrição contém o termo, recebe a categoria. Termos mais longos têm prioridade. Valem para importação e para o que chega dos bancos.</div>
+      <div class="small muted" style="margin-bottom:8px">Se a descrição contém o termo, recebe a categoria. Termos mais longos têm prioridade. Valem para a importação.</div>
       <div class="tw" style="max-height:420px"><table class="t"><thead><tr><th>Termo</th><th>Categoria</th><th></th></tr></thead><tbody>
       ${[...S.regras].sort((a, b) => a.termo.localeCompare(b.termo)).map(r => `<tr><td><code>${esc(r.termo)}</code></td><td class="small">${esc(cat(r.cat).nome)}</td><td class="r"><button class="btn sm ghost" data-er="${r.id}">Editar</button></td></tr>`).join('')}</tbody></table></div>
       <button class="btn sm" id="breap" style="margin-top:10px">Reaplicar regras nos lançamentos sem categoria</button>
@@ -1544,11 +1635,6 @@ async function vConfig(el) {
     linhas.sort((a, b) => b.quando.localeCompare(a.quando));
     const ac = el.querySelector('#acessos');
     if (ac) ac.innerHTML = linhas.length ? '<table class="t"><tbody>' + linhas.slice(0, 10).map(x => `<tr><td>${esc(x.nome)}</td><td>${esc(x.disp)}</td><td class="r">${new Date(x.quando).toLocaleString('pt-BR', {dateStyle: 'short', timeStyle: 'short'})}</td></tr>`).join('') + '</tbody></table>' : 'Nenhum registro.';
-  } catch (e) {}
-  try {
-    const st = (await get(R('sync/status'))).val(); const sx = el.querySelector('#syncst');
-    if (sx) sx.innerHTML = st ? `Última execução do robô: <b>${new Date(st.quando).toLocaleString('pt-BR', {dateStyle: 'short', timeStyle: 'short'})}</b> · ${st.ok ? '<span class="tag ok">ok</span>' : '<span class="tag red">erro</span>'} ${esc(st.msg || '')}<br>Pacotes aguardando: processados automaticamente ao abrir o app.`
-      : 'Ainda não configurada. Siga o guia de instalação, parte "Sincronização com os bancos".';
   } catch (e) {}
 }
 function editarCat(c) {
@@ -1655,7 +1741,6 @@ async function exportarBackup() {
   S.config.ultimoBackup = new Date().toISOString(); await salvar(true);
   const pub = JSON.parse(JSON.stringify(S));
   COLS_PRIV.forEach(c => pub[c] = (pub[c] || []).filter(x => !x.privado));
-  delete pub.chavesSync;
   const usuarios = Object.values(COFRE).map(u => ({id: uid(), nome: u.nome, pessoa: u.pessoa, salt: u.salt, iv: u.iv, iter: u.iter, chave: u.chave}));
   const c = await cifrar(CHAVE, pub);
   const env = {app: 'familia-financas', formato: 2, origem: 'web', usuarios, ...c, salvoEm: new Date().toISOString()};
@@ -1697,7 +1782,7 @@ function lancamentoRapido() {
       const linhas = (await textoPdf(await f.arrayBuffer())).flat(); const c = lerComprovante(linhas);
       if (c.valor) box.querySelector('#qv').value = fmtN(c.valor, 2);
       if (c.data) box.querySelector('#qdt').value = c.data;
-      if (c.para) { box.querySelector('#qd').value = (c.pix ? 'Pix ' : '') + c.para; box.querySelector('#qd').dispatchEvent(new Event('change')); }
+      if (c.para) { box.querySelector('#qd').value = mascarar((c.pix ? 'Pix ' : '') + c.para); box.querySelector('#qd').dispatchEvent(new Event('change')); }
       qe.textContent = c.valor ? 'Confira os dados e salve.' : 'Não encontrei o valor; preencha manualmente.';
     } catch (x) { qe.style.color = ''; qe.textContent = 'Não consegui ler: ' + (x.message || x); }
   };
