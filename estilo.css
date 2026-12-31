@@ -170,3 +170,5 @@ svg text{font-family:inherit}
   table.t th{-webkit-print-color-adjust:exact;print-color-adjust:exact}
   .bar i,.tag,.kpi.dest{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 }
+
+table.t td.r{white-space:nowrap}

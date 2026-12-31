@@ -485,8 +485,8 @@ function render() {
   $('#bsair').onclick = e => { e.preventDefault(); sair(); };
   $('#menu').onclick = () => $('#side').classList.toggle('aberto');
   $('#fab').onclick = lancamentoRapido;
-  $('#fab').classList.toggle('hidden', ui.view === 'importar' || ui.view === 'extrato');
-  const V = {painel: vPainel, resumo: vResumo, lancamentos: vLanc, importar: vImportar, reembolsos: vReembolsos, emprestimos: vEmprestimos, extrato: vExtrato, fixas: vFixas, filhos: vFilhos, contas: vContas, milhas: vMilhas, investimentos: vInvest, metas: vMetas, config: vConfig};
+  $('#fab').classList.toggle('hidden', ['importar', 'extrato', 'acerto'].includes(ui.view));
+  const V = {painel: vPainel, resumo: vResumo, lancamentos: vLanc, importar: vImportar, reembolsos: vReembolsos, emprestimos: vEmprestimos, extrato: vExtrato, fixas: vFixas, acerto: vAcerto, filhos: vFilhos, contas: vContas, milhas: vMilhas, investimentos: vInvest, metas: vMetas, config: vConfig};
   $('#main').innerHTML = ''; (V[ui.view] || vPainel)($('#main'));
 }
 function topo(titulo, {mes = false, pessoa = true, extra = ''} = {}) {
@@ -534,6 +534,24 @@ const venceNoMes = (f, m) => (+f.cada || 1) === 1 || (mesNum(m) - mesNum(f.mesBa
 function proximoMes(f, m) { let k = f.desde && f.desde > m ? f.desde : m; for (let i = 0; i < 12 && !venceNoMes(f, k); i++) k = addMes(k, 1); return k; }
 // o que já foi pago num mês continua aparecendo nele, mesmo se a periodicidade mudar depois
 function fixasVisiveis(m) { m = m || ui.mes; return S.fixas.filter(f => f.ativa !== false && passaPessoa(f.dono || 'casal') && (!f.desde || f.desde <= m) && (venceNoMes(f, m) || S.pagFixas[m]?.[f.id])); }
+// "referente a": texto livre do usuário (uma pessoa, um imóvel); vazio = contas próprias
+const grupoDe = x => (x.grupo || '').trim() || 'Minhas';
+const nomesGrupos = fora => [...new Map([...S.fixas, ...S.lancamentos].filter(x => x !== fora && (x.grupo || '').trim()).map(x => [norm(x.grupo), x.grupo.trim()])).values()].sort((a, b) => a.localeCompare(b));
+// reaproveita a grafia já usada, para não nascer grupo repetido
+const arrumarGrupo = (t, item) => { const n = norm(t || '').trim(); return !n || n === 'MINHAS' ? '' : nomesGrupos(item).find(g => norm(g) === n) || t.trim(); };
+const nomePagador = id => id ? pagadores().find(p => p.id === id)?.nome || '' : '';
+const somaValor = ls => ls.reduce((s, i) => s + i.valor, 0);
+// tudo o que se paga no mês: contas fixas e despesas avulsas marcadas com "referente a" ou "quem paga o boleto"
+function itensAcerto(m) {
+  const pg = S.pagFixas[m] || {};
+  const fixas = S.fixas.filter(f => pg[f.id] || (f.ativa !== false && (!f.desde || f.desde <= m) && venceNoMes(f, m))).map(f => {
+    const p = pg[f.id];
+    return {data: p ? p.data : vencimentoFixa(f, m), desc: f.nome, valor: p ? p.valor : f.valor || 0, previsto: !p, grupo: grupoDe(f), pagaPor: (p ? p.pagaPor : f.pagaPor) || ''};
+  });
+  const avulsas = S.lancamentos.filter(l => l.mesRef === m && (l.origem !== 'fixa' || !S.fixas.some(f => f.id === l.fixa)) && (l.grupo || l.pagaPor) && cat(l.cat).tipo !== 'neutro')
+    .map(l => ({data: l.data, desc: l.desc, valor: -l.valor, previsto: false, grupo: grupoDe(l), pagaPor: l.pagaPor || ''}));
+  return [...fixas, ...avulsas].sort((a, b) => a.grupo.localeCompare(b.grupo) || a.data.localeCompare(b.data));
+}
 function saldoMeta(mt) { return (mt.saldo || 0) + S.investimentos.filter(i => i.meta === mt.id).reduce((s, i) => s + (i.atual || 0), 0); }
 function aplicarRegras(desc) {
   const d = norm(desc);
@@ -570,7 +588,7 @@ function campo(f, v) {
   else if (f.type === 'textarea') inp = `<textarea class="in" id="${id}">${esc(v)}</textarea>`;
   else if (f.type === 'checkbox') return `<div class="fld"><label class="chk"><input type="checkbox" id="${id}" ${v ? 'checked' : ''}> ${esc(f.label)}</label>${f.help ? `<div class="help">${esc(f.help)}</div>` : ''}</div>`;
   else if (f.type === 'money') inp = `<input class="in" id="${id}" inputmode="decimal" value="${v === '' ? '' : esc(fmtN(+v, 2))}" placeholder="0,00">`;
-  else inp = `<input class="in" id="${id}" type="${f.type || 'text'}" ${f.step ? `step="${f.step}"` : ''} ${f.min != null ? `min="${f.min}"` : ''} ${f.max != null ? `max="${f.max}"` : ''} value="${esc(v)}" ${f.ph ? `placeholder="${esc(f.ph)}"` : ''} autocomplete="off">`;
+  else inp = `<input class="in" id="${id}" type="${f.type || 'text'}" ${f.step ? `step="${f.step}"` : ''} ${f.min != null ? `min="${f.min}"` : ''} ${f.max != null ? `max="${f.max}"` : ''} value="${esc(v)}" ${f.ph ? `placeholder="${esc(f.ph)}"` : ''} ${f.lista ? `list="${id}_l"` : ''} autocomplete="off">${f.lista ? `<datalist id="${id}_l">${f.lista.map(x => `<option value="${esc(x)}">`).join('')}</datalist>` : ''}`;
   return `<div class="fld"><label for="${id}">${esc(f.label)}</label>${inp}${f.help ? `<div class="help">${esc(f.help)}</div>` : ''}</div>`;
 }
 const CAMPO_PRIV = () => ({k: 'priv', label: '🔒 Privado — só eu vejo', type: 'checkbox', help: 'Cifrado com uma chave só sua. Os outros usuários não enxergam este item.'});
@@ -645,7 +663,9 @@ function alertas(m) {
   // contas fixas
   for (const f of fixasVisiveis(m)) {
     const pg = S.pagFixas[m]?.[f.id]; if (pg) continue;
-    const v = vencimentoFixa(f, m), d = diasEntre(h, v);
+    const v = vencimentoFixa(f, m), d = diasEntre(h, v), terceiro = nomePagador(f.pagaPor);
+    // quem paga é outro: só lembra de registrar o valor depois do vencimento
+    if (terceiro) { if (d <= 0) a.push({t: `Lançar ${esc(f.nome)} (${esc(terceiro)} paga)`, s: `previsto ${fmtR(f.valor)} · dia ${f.dia}`, btn: `<button class="btn sm" data-pagar="${f.id}">Lançar</button>`}); continue; }
     if (d <= 7) a.push({t: `${esc(f.nome)} — ${d < 0 ? 'vencida há ' + (-d) + ' dia(s)' : d === 0 ? 'vence hoje' : 'vence em ' + d + ' dia(s)'}`, s: `${fmtR(f.valor)} · dia ${f.dia}`, cls: d < 0 ? 'red' : d <= 2 ? 'warn' : '', btn: `<button class="btn sm" data-pagar="${f.id}">Marcar paga</button>`});
   }
   // filhos
@@ -815,11 +835,13 @@ function editarLanc(l) {
     {k: 'parcela', label: 'Parcela (ex.: 3/10)', half: true},
     ...(S.pessoas.length > 1 ? [{k: 'dono', label: 'De quem é o gasto', type: 'select', options: optPessoas(), vazio: '(segue o dono da conta)', half: true}] : []),
     ...(pagadores().length ? [{k: 'resp', label: 'Quem paga (reembolso)', type: 'select', options: optQuem(), vazio: '— não definido —'}] : []),
+    {k: 'grupo', label: 'Referente a', lista: nomesGrupos(), ph: 'para o acerto', half: true},
+    ...(pagadores().length ? [{k: 'pagaPor', label: 'Quem pagou por mim', type: 'select', options: pagadores().map(p => [p.id, p.nome + ' pagou e desconta']), vazio: 'eu paguei', half: true}] : []),
     {k: 'obs', label: 'Observação'},
     CAMPO_PRIV(),
   ], {...l, tipo: tipoIni, valor: Math.abs(l.valor) || ''}, v => {
     const val = Math.abs(v.valor) * (v.tipo === 'saida' ? -1 : 1);
-    const o = {...l, desc: v.desc, valor: val, data: v.data, mesRef: v.mesRef, cat: v.cat, conta: v.conta, parcela: v.parcela.trim(), obs: v.obs, dono: v.dono || '', privado: v.privado};
+    const o = {...l, desc: v.desc, valor: val, data: v.data, mesRef: v.mesRef, cat: v.cat, conta: v.pagaPor ? '' : v.conta, parcela: v.parcela.trim(), obs: v.obs, dono: v.dono || '', grupo: arrumarGrupo(v.grupo, l), pagaPor: v.pagaPor || '', privado: v.privado};
     if (v.resp !== undefined && v.resp !== (l.resp || '')) { o.resp = v.resp; delete o.reemb; if (!novo) delete l.reemb; }
     if (novo) { o.id = uid(); o.origem = 'manual'; o.autor = USER.nome; S.lancamentos.push(o); } else Object.assign(l, o);
   }, {aoExcluir: novo ? null : () => { S.lancamentos = S.lancamentos.filter(x => x.id !== l.id); }});
@@ -1505,15 +1527,16 @@ function vReembolsos(el) {
   for (const l of S.lancamentos) if (!l.resp && conta(l.conta)?.tipo === 'cartao' && cat(l.cat).tipo !== 'neutro') { const k = chaveEstab(l.desc); (porEstab[k] = porEstab[k] || {nome: k, ls: []}).ls.push(l); }
   const novos = Object.values(porEstab).sort((a, b) => b.ls.length - a.ls.length || a.nome.localeCompare(b.nome));
   const responder = (grupos, quem) => { for (const g of grupos) { guardarRegraQuem(g.nome, quem); g.ls.forEach(l => definirQuem(l, quem)); } salvar(); render(); };
+  const desconto = id => somaValor(itensAcerto(m).filter(i => i.pagaPor === id && !i.previsto));
   const linha = l => `<tr><td><input type="checkbox" data-pago="${l.id}" ${pago(l) ? 'checked' : ''} ${pago(l) && !l.reemb ? 'disabled title="Mês já acertado"' : 'title="Reembolsado"'}></td><td class="small">${fmtData(l.data)}</td><td>${esc(l.desc)}${l.parcela ? ` <span class="tag">${l.parcela}</span>` : ''}<div class="small muted">${esc(conta(l.conta)?.nome || 'sem conta')}${l.reemb ? ' · reembolsado em ' + fmtData(l.reemb.em) : ''}</div></td><td>${selQuem(l.resp, `data-quem="${l.id}"`, '?')}</td><td class="r"><b>${fmtR(-l.valor)}</b></td></tr>`;
   el.innerHTML = topo('Reembolsos', {mes: true, pessoa: false, extra: '<button class="btn" id="bcop">Copiar totais</button><button class="btn" id="bcsv">Baixar CSV</button><button class="btn pri" id="bpg">+ Quem reembolsa</button>'}) + `
-  ${r.pessoas.length ? `<div class="grid g3">${r.pessoas.map(p => `<div class="card kpi"><div class="lb">A receber de ${esc(p.nome)}</div><div class="v">${fmtR(p.total - p.recebido)}</div><div class="s">total do mês ${fmtR(p.total)} · recebido ${fmtR(p.recebido)}${p.ant.length ? `<br><a href="#" data-mes="${p.ant.map(l => l.mesRef).sort()[0]}" class="neg">pendente de meses anteriores: ${fmtR(p.totalAnt)}</a>` : ''}</div></div>`).join('')}
+  ${r.pessoas.length ? `<div class="grid g3">${r.pessoas.map(p => `<div class="card kpi"><div class="lb">A receber de ${esc(p.nome)}</div><div class="v">${fmtR(p.total - p.recebido)}</div><div class="s">total do mês ${fmtR(p.total)} · recebido ${fmtR(p.recebido)}${p.ant.length ? `<br><a href="#" data-mes="${p.ant.map(l => l.mesRef).sort()[0]}" class="neg">pendente de meses anteriores: ${fmtR(p.totalAnt)}</a>` : ''}${desconto(p.id) ? `<br>menos ${fmtR(desconto(p.id))} em contas pagas por ${esc(p.nome)} → líquido ${fmtR(p.total - p.recebido - desconto(p.id))}` : ''}</div></div>`).join('')}
     <div class="card kpi"><div class="lb">Cartões de ${esc(titular().nome)}</div><div class="v">${fmtR(r.meus)}</div><div class="s">fica por sua conta</div></div></div>`
     : '<div class="card"><div class="vazio">Cadastre em “+ Quem reembolsa” os nomes que devolvem dinheiro a você.</div></div>'}
   ${r.pessoas.length && novos.length ? `<div class="card" style="margin-top:16px"><h3>Quem paga estes estabelecimentos? (${novos.length}) <span class="x"><button class="btn sm" id="brest">Todos os restantes são de ${esc(titular().nome)}</button></span></h3>
     <div class="small muted" style="margin-bottom:8px">Todos os meses. A resposta vale para todas as compras do estabelecimento e vira regra.</div>
     <div class="tw" style="max-height:460px"><table class="t"><tbody>${novos.map((g, k) => `<tr><td>${esc(g.nome)}</td><td class="r small muted">${g.ls.length}×</td><td class="r">${fmtR(somaGasto(g.ls))}</td><td>${selQuem('', `data-estab="${k}"`, '? escolher')}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
-  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.length || p.ant.length ? `<button class="btn sm pri" data-extrato="${p.id}">Gerar extrato</button> ` : ''}${p.itens.length ? `<button class="btn sm ghost" data-lista="${p.id}">Copiar para planilha</button> ` : ''}${p.itens.some(l => !pago(l)) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
+  ${r.pessoas.map(p => `<div class="card" style="margin-top:16px"><h3>${esc(p.nome)} <span class="x">${p.itens.length || p.ant.length || desconto(p.id) ? `<button class="btn sm pri" data-extrato="${p.id}">Gerar extrato</button> ` : ''}${p.itens.length ? `<button class="btn sm ghost" data-lista="${p.id}">Copiar para planilha</button> ` : ''}${p.itens.some(l => !pago(l)) ? `<button class="btn sm" data-todos="${p.id}">Marcar tudo como reembolsado</button>` : p.itens.length ? '<span class="tag ok">tudo reembolsado</span>' : ''}</span></h3>
     ${p.itens.length ? `<div class="tw"><table class="t"><thead><tr><th>Pago</th><th>Data</th><th>Compra</th><th>Quem paga</th><th class="r">Valor</th></tr></thead><tbody>${p.itens.map(linha).join('')}<tr class="tot"><td></td><td></td><td>Total</td><td></td><td class="r">${fmtR(p.total)}</td></tr></tbody></table></div>` : '<div class="vazio">Nada neste mês.</div>'}</div>`).join('')}
   <div class="grid g2" style="margin-top:16px">
     <div class="card"><h3>Regras de quem paga <span class="x"><button class="btn sm" id="bnrq">+ Nova</button></span></h3>
@@ -1555,10 +1578,13 @@ function vExtrato(el) {
   const ordem = ls => [...ls].sort((a, b) => a.data.localeCompare(b.data));
   const itens = ordem(ui.extrato.ant ? [...p.ant, ...p.itens] : p.itens);
   const total = somaGasto(itens), recebido = somaGasto(itens.filter(pago));
+  const descontos = itensAcerto(m).filter(i => i.pagaPor === p.id && !i.previsto), descontar = descontos.length > 0 && ui.extrato.descontar !== false;
+  const liquido = total - recebido - (descontar ? somaValor(descontos) : 0);
   const nome = l => { const r = regraDe(l.desc); return r && r.quem === l.resp && r.rotulo ? r.rotulo : ''; };
   const porTipo = {}; for (const l of itens) { const k = nome(l) || cat(l.cat).nome; (porTipo[k] = porTipo[k] || []).push(l); }
   el.innerHTML = `<div class="ctrl noprint" style="margin-bottom:14px"><button class="btn" id="xv">‹ Voltar</button><button class="btn pri" id="xp">Imprimir / salvar PDF</button>
-    ${p.ant.length ? `<label class="chk"><input type="checkbox" id="xa" ${ui.extrato.ant ? 'checked' : ''}> incluir pendências de meses anteriores (${fmtR(p.totalAnt)})</label>` : ''}</div>
+    ${p.ant.length ? `<label class="chk"><input type="checkbox" id="xa" ${ui.extrato.ant ? 'checked' : ''}> incluir pendências de meses anteriores (${fmtR(p.totalAnt)})</label>` : ''}
+    ${descontos.length ? `<label class="chk"><input type="checkbox" id="xd" ${descontar ? 'checked' : ''}> descontar contas que ${esc(p.nome)} pagou (${fmtR(somaValor(descontos))})</label>` : ''}</div>
   <div class="folha">
     <h2>Extrato de reembolso — ${esc(p.nome)}</h2>
     <div class="muted">Competência: ${nomeMes(m)}${ui.extrato.ant ? ' e pendências anteriores' : ''} · a reembolsar a ${esc(titular().nome)} · emitido em ${fmtData(hoje())}</div>
@@ -1569,12 +1595,14 @@ function vExtrato(el) {
     ${recebido ? `<tr><td colspan="4">Já reembolsado</td><td class="r">${fmtR(recebido)}</td></tr><tr class="tot"><td colspan="4">Saldo a reembolsar</td><td class="r">${fmtR(total - recebido)}</td></tr>` : ''}
     </tbody></table>
     <h3 style="margin-top:22px">Resumo</h3><table class="t"><tbody>${Object.entries(porTipo).map(([k, ls]) => [k, somaGasto(ls), ls.length]).sort((a, b) => b[1] - a[1]).map(([k, v, n]) => `<tr><td>${esc(k)}</td><td class="r small muted">${n}×</td><td class="r">${fmtR(v)}</td></tr>`).join('')}</tbody></table>` : '<div class="vazio">Nada a reembolsar neste mês.</div>'}
+    ${descontar ? `<h3 style="margin-top:22px">Contas que ${esc(p.nome)} pagou por ${esc(titular().nome)}</h3><table class="t"><tbody>
+    ${descontos.map(i => `<tr><td class="small">${fmtData(i.data)}</td><td>${esc(i.desc)}</td><td class="small muted">${esc(i.grupo)}</td><td class="r">${fmtR(i.valor)}</td></tr>`).join('')}
+    <tr class="tot"><td colspan="3">Total a descontar</td><td class="r">${fmtR(somaValor(descontos))}</td></tr>
+    <tr class="tot"><td colspan="3">${liquido >= 0 ? 'Líquido a receber de ' : 'Líquido a pagar a '}${esc(p.nome)}</td><td class="r">${fmtR(Math.abs(liquido))}</td></tr></tbody></table>` : ''}
   </div>`;
   el.querySelector('#xv').onclick = () => { ui.view = 'reembolsos'; render(); };
-  el.querySelector('#xp').onclick = () => {
-    // o navegador usa o título como nome do arquivo PDF
-    const t = document.title; document.title = `Reembolso ${p.nome} ${m}`; addEventListener('afterprint', () => document.title = t, {once: true}); print();
-  };
+  el.querySelector('#xp').onclick = () => imprimirComo(`Reembolso ${p.nome} ${m}`);
+  const xd = el.querySelector('#xd'); if (xd) xd.onchange = () => { ui.extrato.descontar = xd.checked; render(); };
   const xa = el.querySelector('#xa'); if (xa) xa.onchange = () => { ui.extrato.ant = xa.checked; render(); };
 }
 function editarPagador(p) {
@@ -1653,33 +1681,44 @@ function editarEmprestimo(e) {
    CONTAS FIXAS
    ===================================================================== */
 function vFixas(el) {
-  const m = ui.mes, fx = fixasVisiveis().sort((a, b) => (a.dia || 0) - (b.dia || 0)), pg = S.pagFixas[m] || {};
+  const m = ui.mes, pg = S.pagFixas[m] || {};
+  const grupos = [...new Set(S.fixas.map(grupoDe))].sort((a, b) => a.localeCompare(b));
+  if (!grupos.includes(ui.grupo)) ui.grupo = '';
+  const doGrupo = f => !ui.grupo || grupoDe(f) === ui.grupo;
+  const fx = fixasVisiveis().filter(doGrupo).sort((a, b) => grupoDe(a).localeCompare(grupoDe(b)) || (a.dia || 0) - (b.dia || 0));
+  const porGrupo = !ui.grupo && new Set(fx.map(grupoDe)).size > 1;
+  const terceiros = fx.reduce((s, f) => s + (pg[f.id]?.pagaPor ? pg[f.id].valor : 0), 0);
   const prev = fx.reduce((s, f) => s + (f.valor || 0), 0), pago = fx.reduce((s, f) => s + (pg[f.id]?.valor || 0), 0);
-  const inativas = S.fixas.filter(f => f.ativa === false);
-  const outras = S.fixas.filter(f => f.ativa !== false && passaPessoa(f.dono || 'casal') && !fx.includes(f))
+  const inativas = S.fixas.filter(f => f.ativa === false && doGrupo(f));
+  const outras = S.fixas.filter(f => f.ativa !== false && passaPessoa(f.dono || 'casal') && doGrupo(f) && !fx.includes(f))
     .map(f => ({f, prox: vencimentoFixa(f, proximoMes(f, m))})).sort((a, b) => a.prox.localeCompare(b.prox));
-  el.innerHTML = topo('Contas fixas', {mes: true, extra: '<button class="btn pri" id="bnova">+ Nova conta fixa</button>'}) + `
+  el.innerHTML = topo('Contas fixas', {mes: true, extra: '<button class="btn" id="bacerto">Gerar acerto</button><button class="btn pri" id="bnova">+ Nova conta fixa</button>'}) + `
+  ${grupos.length > 1 ? `<div class="ctrl" style="margin-bottom:12px"><div class="seg" id="segg"><button data-g="" class="${ui.grupo ? '' : 'on'}">Todas</button>${grupos.map(g => `<button data-g="${esc(g)}" class="${ui.grupo === g ? 'on' : ''}">${esc(g)}</button>`).join('')}</div></div>` : ''}
   <div class="grid g3">
     <div class="card kpi"><div class="lb">Previsto no mês</div><div class="v">${fmtR(prev)}</div><div class="s">${fx.length} contas ativas</div></div>
-    <div class="card kpi"><div class="lb">Pago</div><div class="v pos">${fmtR(pago)}</div><div class="s">${Object.keys(pg).filter(id => fx.some(f => f.id === id)).length} de ${fx.length}</div></div>
-    <div class="card kpi dest"><div class="lb">Falta pagar</div><div class="v">${fmtR(Math.max(0, fx.filter(f => !pg[f.id]).reduce((s, f) => s + (f.valor || 0), 0)))}</div></div>
+    <div class="card kpi"><div class="lb">Pago</div><div class="v pos">${fmtR(pago)}</div><div class="s">${Object.keys(pg).filter(id => fx.some(f => f.id === id)).length} de ${fx.length}${terceiros ? ` · ${fmtR(terceiros)} por terceiros` : ''}</div></div>
+    <div class="card kpi dest"><div class="lb">Falta pagar</div><div class="v">${fmtR(Math.max(0, fx.filter(f => !pg[f.id] && !nomePagador(f.pagaPor)).reduce((s, f) => s + (f.valor || 0), 0)))}</div></div>
   </div>
   <div class="card" style="margin-top:16px">
     ${fx.length ? `<div class="tw"><table class="t"><thead><tr><th>Vence</th><th>Conta</th><th>Categoria</th><th>Pagar por</th>${S.pessoas.length > 1 ? '<th>De quem</th>' : ''}<th>Boleto vem de</th><th class="r">Previsto</th><th>Situação</th><th></th></tr></thead><tbody>
-    ${fx.map(f => { const p = pg[f.id]; const v = vencimentoFixa(f, m); const d = diasEntre(hoje(), v); const fi = S.filhos.find(x => x.id === f.filho); const rec = S.cobrancas[m]?.[f.id];
-      return `<tr><td><b>${String(f.dia).padStart(2, '0')}</b></td><td>${esc(f.nome)}${f.privado ? ' 🔒' : ''}${nomePeriodo(f) ? ` <span class="tag">${nomePeriodo(f)}</span>` : ''}${f.obs ? `<div class="small muted">${esc(f.obs)}</div>` : ''}</td><td class="small">${esc(cat(f.cat).nome)}</td><td class="small">${esc(conta(f.conta)?.nome || f.forma || '')}</td>${S.pessoas.length > 1 ? `<td class="small">${esc(nomePessoa(f.dono || 'casal'))}</td>` : ''}
+    ${fx.map((f, i) => { const p = pg[f.id]; const v = vencimentoFixa(f, m); const d = diasEntre(hoje(), v); const fi = S.filhos.find(x => x.id === f.filho); const rec = S.cobrancas[m]?.[f.id];
+      const terceiro = nomePagador(p ? p.pagaPor : f.pagaPor);
+      const titulo = porGrupo && (!i || grupoDe(fx[i - 1]) !== grupoDe(f)) ? `<tr class="tot"><td colspan="${S.pessoas.length > 1 ? 9 : 8}">${esc(grupoDe(f))} · ${fmtR(fx.filter(x => grupoDe(x) === grupoDe(f)).reduce((s, x) => s + (pg[x.id]?.valor ?? x.valor ?? 0), 0))}</td></tr>` : '';
+      return titulo + `<tr><td><b>${String(f.dia).padStart(2, '0')}</b></td><td>${esc(f.nome)}${f.privado ? ' 🔒' : ''}${nomePeriodo(f) ? ` <span class="tag">${nomePeriodo(f)}</span>` : ''}${f.obs ? `<div class="small muted">${esc(f.obs)}</div>` : ''}</td><td class="small">${esc(cat(f.cat).nome)}</td><td class="small">${terceiro ? esc(terceiro) + ' (desconta de mim)' : esc(conta(f.conta)?.nome || f.forma || '')}</td>${S.pessoas.length > 1 ? `<td class="small">${esc(nomePessoa(f.dono || 'casal'))}</td>` : ''}
       <td class="small">${fi ? esc(fi.nome) + (p ? '' : rec ? ' <span class="tag ok">recebido</span>' : ' <span class="tag warn">aguardando</span>') : '·'}</td>
       <td class="r">${fmtR(f.valor)}</td>
-      <td>${p ? `<span class="tag ok">pago ${fmtData(p.data)} · ${fmtR(p.valor)}</span>` : d < 0 ? `<span class="tag red">vencida</span>` : d <= 5 ? `<span class="tag warn">vence em ${d}d</span>` : '<span class="tag">em aberto</span>'}</td>
-      <td class="r" style="white-space:nowrap">${p ? `<button class="btn sm ghost" data-desf="${f.id}">Desfazer</button>` : `<button class="btn sm" data-pagar="${f.id}">Pagar</button>`} <button class="btn sm ghost" data-ed="${f.id}">Editar</button></td></tr>`; }).join('')}
+      <td>${p ? `<span class="tag ok">pago ${fmtData(p.data)} · ${fmtR(p.valor)}</span>` : terceiro ? '<span class="tag">a lançar</span>' : d < 0 ? `<span class="tag red">vencida</span>` : d <= 5 ? `<span class="tag warn">vence em ${d}d</span>` : '<span class="tag">em aberto</span>'}</td>
+      <td class="r" style="white-space:nowrap">${p ? `<button class="btn sm ghost" data-desf="${f.id}">Desfazer</button>` : `<button class="btn sm" data-pagar="${f.id}">${terceiro ? 'Lançar' : 'Pagar'}</button>`} <button class="btn sm ghost" data-ed="${f.id}">Editar</button></td></tr>`; }).join('')}
     </tbody></table></div>` : outras.length ? '<div class="vazio">Nenhuma conta vence neste mês.</div>' : '<div class="vazio">Cadastre aluguel/condomínio, luz, água, internet, escola, plano de saúde, seguros, assinaturas… e acompanhe mês a mês o que já foi pago.</div>'}
   </div>
   ${outras.length ? `<div class="card" style="margin-top:16px"><h3>Não vencem neste mês</h3><div class="tw"><table class="t"><tbody>
-    ${outras.map(({f, prox}) => `<tr><td>${esc(f.nome)}${f.privado ? ' 🔒' : ''} <span class="tag">${nomePeriodo(f) || 'mensal'}</span></td><td class="small muted">próximo em ${fmtData(prox)}</td><td class="r">${fmtR(f.valor)}</td><td class="r"><button class="btn sm ghost" data-ed="${f.id}">Editar</button></td></tr>`).join('')}
+    ${outras.map(({f, prox}) => `<tr><td>${esc(f.nome)}${f.privado ? ' 🔒' : ''} <span class="tag">${nomePeriodo(f) || 'mensal'}</span></td><td class="small muted">${esc(grupoDe(f))} · próximo em ${fmtData(prox)}</td><td class="r">${fmtR(f.valor)}</td><td class="r"><button class="btn sm ghost" data-ed="${f.id}">Editar</button></td></tr>`).join('')}
     </tbody></table></div></div>` : ''}
   ${inativas.length ? `<div class="card" style="margin-top:16px"><h3>Desativadas</h3>${inativas.map(f => `<span class="tag" style="margin:2px;cursor:pointer" data-ed="${f.id}">${esc(f.nome)}</span>`).join('')}</div>` : ''}`;
   ligarTopo(el);
   el.querySelector('#bnova').onclick = () => editarFixa();
+  el.querySelectorAll('#segg button').forEach(b => b.onclick = () => { ui.grupo = b.dataset.g; render(); });
+  el.querySelector('#bacerto').onclick = () => { ui.acerto = {grupo: ui.grupo, previstos: false}; ui.view = 'acerto'; render(); scrollTo(0, 0); };
   el.querySelectorAll('[data-ed]').forEach(b => b.onclick = () => editarFixa(S.fixas.find(f => f.id === b.dataset.ed)));
   el.querySelectorAll('[data-pagar]').forEach(b => b.onclick = () => pagarFixa(b.dataset.pagar, m));
   el.querySelectorAll('[data-desf]').forEach(b => b.onclick = () => {
@@ -1691,6 +1730,8 @@ function editarFixa(f) {
   const novo = !f; f = f || {dia: 10, ativa: true, dono: ui.pessoa !== 'todos' ? ui.pessoa : 'casal'};
   formModal(novo ? 'Nova conta fixa' : 'Editar conta fixa', [
     {k: 'nome', label: 'Nome', req: true, ph: 'Ex.: Condomínio, Luz, Escola do João'},
+    {k: 'grupo', label: 'Referente a', lista: nomesGrupos(), ph: 'vazio = minhas', half: true, help: 'Nome de quem ou do imóvel.'},
+    {k: 'pagaPor', label: 'Quem paga o boleto', type: 'select', options: pagadores().map(p => [p.id, p.nome + ' paga e desconta de mim']), vazio: 'Eu pago', half: true, help: pagadores().length ? '' : 'Cadastre em Reembolsos → + Quem reembolsa.'},
     {k: 'valor', label: 'Valor previsto (R$)', type: 'money', half: true},
     {k: 'dia', label: 'Dia do vencimento', type: 'number', min: 1, max: 31, half: true},
     {k: 'cada', label: 'Repete', type: 'select', options: PERIODOS.map(p => [p[0], p[2] ? `${p[1]} (${p[2]})` : p[1]]), half: true},
@@ -1705,23 +1746,72 @@ function editarFixa(f) {
   ], {...f, cada: f.cada || 1, mesBase: f.mesBase || ui.mes}, v => {
     v.cada = +v.cada || 1;
     if (v.cada > 1 && !v.mesBase) { toast('Informe um mês em que essa conta vence.'); return false; }
+    v.grupo = arrumarGrupo(v.grupo, f);
     Object.assign(f, v); f.dia = Math.min(31, Math.max(1, +v.dia || 1)); if (novo) { f.id = uid(); f.desde = ui.mes < mesAtual() ? ui.mes : mesAtual(); S.fixas.push(f); }
   },
   {aoExcluir: novo ? null : () => { S.fixas = S.fixas.filter(x => x.id !== f.id); }});
 }
 function pagarFixa(id, m) {
-  const f = S.fixas.find(x => x.id === id);
-  formModal('Registrar pagamento', [
+  const f = S.fixas.find(x => x.id === id), terceiro = nomePagador(f.pagaPor);
+  formModal(terceiro ? `Lançar conta paga por ${terceiro}` : 'Registrar pagamento', [
     {k: 'valor', label: 'Valor pago (R$)', type: 'money', req: true, half: true},
     {k: 'data', label: 'Data do pagamento', type: 'date', req: true, half: true},
-    {k: 'conta', label: 'Pago com', type: 'select', options: optContas(), vazio: '— sem conta —'},
-    {k: 'lancar', label: 'Criar lançamento de despesa', type: 'checkbox', help: 'Desmarque se esse pagamento já vai entrar pela importação do extrato/fatura (evita contar em dobro).'},
+    ...(terceiro ? [] : [{k: 'conta', label: 'Pago com', type: 'select', options: optContas(), vazio: '— sem conta —'}]),
+    {k: 'lancar', label: 'Criar lançamento de despesa', type: 'checkbox', help: terceiro ? `Conta como despesa sua, já que ${terceiro} desconta de você.` : 'Desmarque se esse pagamento já vai entrar pela importação do extrato/fatura (evita contar em dobro).'},
   ], {valor: f.valor, data: hoje() < vencimentoFixa(f, m) ? hoje() : vencimentoFixa(f, m), conta: f.conta, lancar: true}, v => {
     S.pagFixas[m] = S.pagFixas[m] || {};
+    const de = terceiro ? '' : v.conta, pagaPor = terceiro ? f.pagaPor : '';
     let lanc = null;
-    if (v.lancar) { lanc = uid(); S.lancamentos.push({id: lanc, data: v.data, mesRef: m, desc: f.nome, valor: -Math.abs(v.valor), cat: f.cat, conta: v.conta, dono: f.dono || '', origem: 'fixa', fixa: f.id, autor: USER.nome}); }
-    S.pagFixas[m][f.id] = {valor: Math.abs(v.valor), data: v.data, conta: v.conta, lanc, por: USER.nome};
+    if (v.lancar) { lanc = uid(); S.lancamentos.push({id: lanc, data: v.data, mesRef: m, desc: f.nome, valor: -Math.abs(v.valor), cat: f.cat, conta: de, dono: f.dono || '', grupo: f.grupo || '', pagaPor, origem: 'fixa', fixa: f.id, autor: USER.nome}); }
+    S.pagFixas[m][f.id] = {valor: Math.abs(v.valor), data: v.data, conta: de, lanc, pagaPor, por: USER.nome};
   }, {sub: f.nome + ' · ' + nomeMes(m)});
+}
+
+/* acerto do mês por grupo: imprimir, salvar em PDF, copiar para planilha ou CSV */
+function vAcerto(el) {
+  const m = ui.mes, todos = itensAcerto(m), grupos = [...new Set(todos.map(i => i.grupo))];
+  const g = grupos.includes(ui.acerto?.grupo) ? ui.acerto.grupo : '', prev = !!ui.acerto?.previstos;
+  const escopo = todos.filter(i => !g || i.grupo === g), faltam = escopo.filter(i => i.previsto);
+  const itens = prev ? escopo : escopo.filter(i => !i.previsto);
+  const quem = i => nomePagador(i.pagaPor) || titular().nome;
+  const nomes = [...new Set(itens.map(i => i.grupo))];
+  el.innerHTML = `<div class="ctrl noprint" style="margin-bottom:14px"><button class="btn" id="av">‹ Voltar</button>
+    <div class="mesnav"><button id="mprev">‹</button><span>${nomeMes(m)}</span><button id="mnext">›</button></div>
+    <select class="in" id="ag" style="width:auto"><option value="">Todas as contas</option>${grupos.map(x => `<option value="${esc(x)}" ${x === g ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
+    <button class="btn pri" id="ap">Imprimir / salvar PDF</button><button class="btn" id="ac">Copiar para planilha</button><button class="btn" id="as">Baixar CSV</button></div>
+  ${faltam.length ? `<div class="alert warn noprint"><div class="tx"><b>${faltam.length} conta(s) ainda sem valor lançado</b><span class="small muted">${faltam.map(i => esc(i.desc)).join(', ')}</span></div><label class="chk"><input type="checkbox" id="aprev" ${prev ? 'checked' : ''}> incluir pelo valor previsto</label></div>` : ''}
+  <div class="folha">
+    <h2>Acerto de contas — ${esc(g || 'todas')}</h2>
+    <div class="muted">Competência: ${nomeMes(m)} · emitido em ${fmtData(hoje())}</div>
+    <div class="filete"></div>
+    ${itens.length ? `<table class="t"><thead><tr><th>Data</th><th>Conta</th><th>Paga por</th><th class="r">Valor</th></tr></thead><tbody>
+    ${nomes.map(n => { const ls = itens.filter(i => i.grupo === n); return (nomes.length > 1 ? `<tr><td colspan="4"><b>${esc(n)}</b></td></tr>` : '')
+      + ls.map(i => `<tr><td class="small">${fmtData(i.data)}</td><td>${esc(i.desc)}${i.previsto ? ' <span class="tag warn">previsto</span>' : ''}</td><td class="small">${esc(quem(i))}</td><td class="r">${fmtR(i.valor)}</td></tr>`).join('')
+      + (nomes.length > 1 ? `<tr><td colspan="3" class="muted">Subtotal ${esc(n)}</td><td class="r"><b>${fmtR(somaValor(ls))}</b></td></tr>` : ''); }).join('')}
+    <tr class="tot"><td colspan="3">Total (${itens.length} contas)</td><td class="r">${fmtR(somaValor(itens))}</td></tr>
+    </tbody></table>
+    <h3 style="margin-top:22px">Quem pagou</h3><table class="t"><tbody>${[...new Set(itens.map(quem))].map(n => `<tr><td>${esc(n)}</td><td class="r">${fmtR(somaValor(itens.filter(i => quem(i) === n)))}</td></tr>`).join('')}</tbody></table>` : '<div class="vazio">Nada lançado neste mês.</div>'}
+  </div>`;
+  ligarTopo(el);
+  el.querySelector('#av').onclick = () => { ui.view = 'fixas'; render(); };
+  el.querySelector('#ag').onchange = e => { ui.acerto.grupo = e.target.value; render(); };
+  const ap = el.querySelector('#aprev'); if (ap) ap.onchange = () => { ui.acerto.previstos = ap.checked; render(); };
+  const arquivo = `Acerto ${g || 'todas'} ${m}`;
+  el.querySelector('#ap').onclick = () => imprimirComo(arquivo);
+  el.querySelector('#ac').onclick = () => {
+    const txt = nomes.flatMap(n => [...(nomes.length > 1 ? [celula(n)] : []), ...itens.filter(i => i.grupo === n).map(i => `${celula(i.desc + ' ' + fmtData(i.data).slice(0, 5))}\t${numCsv(i.valor)}`)]).join('\n');
+    navigator.clipboard.writeText(txt).then(() => toast('Lista copiada: cole na planilha'), () => toast('Não consegui copiar.'));
+  };
+  el.querySelector('#as').onclick = () => {
+    const linhas = [['Referente a', 'Data', 'Conta', 'Paga por', 'Valor', 'Situação'].join(';'), ...itens.map(i => [celula(i.grupo), fmtData(i.data), celula(i.desc), celula(quem(i)), numCsv(i.valor), i.previsto ? 'previsto' : 'pago'].join(';'))];
+    baixarCsv('\uFEFF' + linhas.join('\r\n'), arquivo.replace(/[^\p{L}\p{N}]+/gu, '_') + '.csv');
+  };
+}
+// o navegador usa o título como nome do arquivo PDF
+function imprimirComo(nome) { const t = document.title; document.title = nome; addEventListener('afterprint', () => document.title = t, {once: true}); print(); }
+function baixarCsv(texto, nome) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([texto], {type: 'text/csv;charset=utf-8'})); a.download = nome; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
 /* =====================================================================
