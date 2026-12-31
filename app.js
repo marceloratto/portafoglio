@@ -1688,7 +1688,7 @@ function vFixas(el) {
   const inativas = S.fixas.filter(f => f.ativa === false && doGrupo(f));
   const outras = S.fixas.filter(f => f.ativa !== false && passaPessoa(f.dono || 'casal') && doGrupo(f) && !fx.includes(f))
     .map(f => ({f, prox: vencimentoFixa(f, proximoMes(f, m))})).sort((a, b) => a.prox.localeCompare(b.prox));
-  el.innerHTML = topo('Contas fixas', {mes: true, extra: '<button class="btn" id="bacerto">Gerar acerto</button><button class="btn pri" id="bnova">+ Nova conta fixa</button>'}) + `
+  el.innerHTML = topo('Contas fixas', {mes: true, extra: '<button class="btn" id="blista">Importar lista</button><button class="btn" id="bacerto">Gerar acerto</button><button class="btn pri" id="bnova">+ Nova conta fixa</button>'}) + `
   ${grupos.length > 1 ? `<div class="ctrl" style="margin-bottom:12px"><div class="seg" id="segg"><button data-g="" class="${ui.grupo ? '' : 'on'}">Todas</button>${grupos.map(g => `<button data-g="${esc(g)}" class="${ui.grupo === g ? 'on' : ''}">${esc(g)}</button>`).join('')}</div></div>` : ''}
   <div class="grid g3">
     <div class="card kpi"><div class="lb">Previsto no mês</div><div class="v">${fmtR(prev)}</div><div class="s">${fx.length} contas ativas</div></div>
@@ -1713,6 +1713,7 @@ function vFixas(el) {
   ${inativas.length ? `<div class="card" style="margin-top:16px"><h3>Desativadas</h3>${inativas.map(f => `<span class="tag" style="margin:2px;cursor:pointer" data-ed="${f.id}">${esc(f.nome)}</span>`).join('')}</div>` : ''}`;
   ligarTopo(el);
   el.querySelector('#bnova').onclick = () => editarFixa();
+  el.querySelector('#blista').onclick = abrirLista;
   el.querySelectorAll('#segg button').forEach(b => b.onclick = () => { ui.grupo = b.dataset.g; render(); });
   el.querySelector('#bacerto').onclick = () => { ui.acerto = {grupo: ui.grupo, previstos: false}; ui.view = 'acerto'; render(); scrollTo(0, 0); };
   el.querySelectorAll('[data-ed]').forEach(b => b.onclick = () => editarFixa(S.fixas.find(f => f.id === b.dataset.ed)));
@@ -1761,6 +1762,70 @@ function pagarFixa(id, m) {
     if (v.lancar) { lanc = uid(); S.lancamentos.push({id: lanc, data: v.data, mesRef: m, desc: f.nome, valor: -Math.abs(v.valor), cat: f.cat, conta: de, dono: f.dono || '', grupo: f.grupo || '', pagaPor, origem: 'fixa', fixa: f.id, autor: USER.nome}); }
     S.pagFixas[m][f.id] = {valor: Math.abs(v.valor), data: v.data, conta: de, lanc, pagaPor, por: USER.nome};
   }, {sub: f.nome + ' · ' + nomeMes(m)});
+}
+
+/* ---------------- importar lista de contas (arquivo ou colado da planilha) ---------------- */
+// colunas: nome; valor; dia; referente a; quem paga. Só o nome é obrigatório.
+function lerListaContas(txt) {
+  const linhas = txt.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
+  const sep = linhas.some(l => l.includes('\t')) ? '\t' : ';';
+  const colunas = linhas.map(l => l.split(sep).map(x => x.trim().replace(/^"(.*)"$/, '$1')));
+  const cab = colunas.findIndex(c => norm(c[0] || '') === 'NOME');
+  const pos = {nome: 0, valor: 1, dia: 2, grupo: 3, paga: 4};
+  if (cab >= 0) colunas[cab].forEach((c, i) => { const n = norm(c); const k = /^VALOR/.test(n) ? 'valor' : /^(DIA|VENC)/.test(n) ? 'dia' : /^(REFERENTE|GRUPO)/.test(n) ? 'grupo' : /PAGA/.test(n) ? 'paga' : ''; if (k) pos[k] = i; });
+  return colunas.slice(cab + 1).map(c => {
+    const nome = c[pos.nome] || '', bruto = c[pos.valor] || '', quem = norm(c[pos.paga] || '');
+    return {nome, valor: Math.abs(parseBR(bruto)), dia: Math.min(31, Math.max(0, parseInt(c[pos.dia], 10) || 0)), grupo: c[pos.grupo] || '',
+      pagaPor: quem ? pagadores().find(p => norm(p.nome) === quem)?.id || '' : '', encerrada: /ENCERRAD/.test(norm(bruto))};
+  }).filter((x, i) => x.nome && !/^TOTAL\b/.test(norm(x.nome)) && !(i === 0 && cab < 0 && !x.valor && !x.encerrada && /[A-Za-z]{3}/.test(String(colunas[0][1] || ''))));
+}
+function abrirLista() {
+  const box = modal(`<h3>Importar lista de contas</h3><div class="filete"></div>
+    <div class="small muted" style="margin-bottom:10px">Cole as colunas da planilha (nome e valor) ou escolha um arquivo CSV. Você confere antes de gravar.</div>
+    <div class="fld"><textarea class="in" id="lt" style="min-height:150px" placeholder="Luz&#9;791,90"></textarea></div>
+    <div class="fld"><input type="file" id="la" accept=".csv,.txt" class="in"></div>
+    <div class="erro" id="lerr"></div><div class="acts"><button class="btn" id="lcan">Cancelar</button><button class="btn pri" id="lok">Conferir</button></div>`, {lg: true});
+  box.querySelector('#lcan').onclick = fecharModal;
+  box.querySelector('#la').onchange = async e => { if (e.target.files[0]) box.querySelector('#lt').value = await lerTexto(e.target.files[0]); };
+  box.querySelector('#lok').onclick = () => {
+    const itens = lerListaContas(box.querySelector('#lt').value);
+    if (!itens.length) { box.querySelector('#lerr').textContent = 'Não achei nenhuma conta. Cada linha precisa de um nome e um valor.'; return; }
+    conferirLista(itens);
+  };
+}
+function conferirLista(itens) {
+  const pags = pagadores();
+  itens.forEach(x => { x.atual = S.fixas.find(f => norm(f.nome) === norm(x.nome)); x.sel = x.valor > 0 && !x.encerrada; });
+  const box = modal(`<h3>Conferir ${itens.length} contas</h3><div class="filete"></div>
+    <div class="frow"><div class="fld"><label>Mês dos valores</label><input class="in" type="month" id="lm" value="${ui.mes}"></div>
+    <div class="fld"><label class="chk" style="margin-top:22px"><input type="checkbox" id="lp" checked> marcar como pagas nesse mês</label><div class="help">Não cria lançamento: o débito já vem no extrato do banco.</div></div></div>
+    <datalist id="lg">${nomesGrupos().map(g => `<option value="${esc(g)}">`).join('')}</datalist>
+    <div class="tw" style="max-height:52vh"><table class="t"><thead><tr><th></th><th>Conta</th><th class="r">Valor</th><th>Dia</th><th>Referente a</th><th>Quem paga</th></tr></thead><tbody>
+    ${itens.map((x, i) => `<tr><td><input type="checkbox" data-s="${i}" ${x.sel ? 'checked' : ''}></td><td>${esc(x.nome)}${x.atual ? '<div class="small muted">já cadastrada: só registra o valor do mês</div>' : ''}</td><td class="r">${fmtR(x.valor)}</td>
+      <td><input class="in" data-d="${i}" type="number" min="1" max="31" value="${x.atual ? x.atual.dia : x.dia || ''}" style="width:70px" ${x.atual ? 'disabled' : ''}></td>
+      <td><input class="in" data-g="${i}" list="lg" value="${esc(x.atual ? x.atual.grupo || '' : x.grupo)}" placeholder="minhas" style="width:170px" ${x.atual ? 'disabled' : ''}></td>
+      <td><select class="in" data-q="${i}" ${x.atual ? 'disabled' : ''}><option value="">Eu</option>${pags.map(p => `<option value="${p.id}" ${(x.atual ? x.atual.pagaPor : x.pagaPor) === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('')}</select></td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="help">Sem o dia do vencimento, a conta fica para o fim do mês.</div>
+    <div class="acts"><button class="btn" id="lcan">Cancelar</button><button class="btn pri" id="limp">Importar</button></div>`, {lg: true});
+  box.querySelector('#lcan').onclick = fecharModal;
+  box.querySelector('#limp').onclick = () => {
+    const m = box.querySelector('#lm').value || ui.mes, pagar = box.querySelector('#lp').checked;
+    let novas = 0, pagas = 0;
+    itens.forEach((x, i) => {
+      if (!box.querySelector(`[data-s="${i}"]`).checked) return;
+      let f = x.atual;
+      if (!f) {
+        f = {id: uid(), nome: x.nome, valor: x.valor, dia: +box.querySelector(`[data-d="${i}"]`).value || 31, cat: '', conta: '', dono: 'casal', ativa: true, cada: 1,
+          grupo: arrumarGrupo(box.querySelector(`[data-g="${i}"]`).value), pagaPor: box.querySelector(`[data-q="${i}"]`).value, desde: m < mesAtual() ? m : mesAtual()};
+        S.fixas.push(f); novas++;
+      } else if (f.desde && f.desde > m) f.desde = m;
+      if (pagar && x.valor > 0 && !S.pagFixas[m]?.[f.id]) {
+        (S.pagFixas[m] = S.pagFixas[m] || {})[f.id] = {valor: x.valor, data: vencimentoFixa(f, m), conta: '', lanc: null, pagaPor: f.pagaPor || '', por: USER.nome}; pagas++;
+      }
+    });
+    salvar(); fecharModal(); ui.mes = m; ui.grupo = ''; render(); toast(`${novas} conta(s) criada(s) · ${pagas} valor(es) registrado(s) em ${nomeMes(m)}`, 6000);
+  };
 }
 
 /* acerto do mês por grupo: imprimir, salvar em PDF, copiar para planilha ou CSV */
