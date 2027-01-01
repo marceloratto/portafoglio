@@ -1683,6 +1683,7 @@ function vFixas(el) {
   const doGrupo = f => !ui.grupo || grupoDe(f) === ui.grupo;
   const fx = fixasVisiveis().filter(doGrupo).sort((a, b) => grupoDe(a).localeCompare(grupoDe(b)) || (a.dia || 0) - (b.dia || 0));
   const porGrupo = !ui.grupo && new Set(fx.map(grupoDe)).size > 1;
+  const sug = sugestoesExtrato(m), sugNovas = sug.filter(x => x.nova).length;
   const terceiros = fx.reduce((s, f) => s + (pg[f.id]?.pagaPor ? pg[f.id].valor : 0), 0);
   const prev = fx.reduce((s, f) => s + (f.valor || 0), 0), pago = fx.reduce((s, f) => s + (pg[f.id]?.valor || 0), 0);
   const inativas = S.fixas.filter(f => f.ativa === false && doGrupo(f));
@@ -1690,6 +1691,7 @@ function vFixas(el) {
     .map(f => ({f, prox: vencimentoFixa(f, proximoMes(f, m))})).sort((a, b) => a.prox.localeCompare(b.prox));
   el.innerHTML = topo('Contas fixas', {mes: true, extra: '<button class="btn" id="blista">Importar lista</button><button class="btn" id="bacerto">Gerar acerto</button><button class="btn pri" id="bnova">+ Nova conta fixa</button>'}) + `
   ${grupos.length > 1 ? `<div class="ctrl" style="margin-bottom:12px"><div class="seg" id="segg"><button data-g="" class="${ui.grupo ? '' : 'on'}">Todas</button>${grupos.map(g => `<button data-g="${esc(g)}" class="${ui.grupo === g ? 'on' : ''}">${esc(g)}</button>`).join('')}</div></div>` : ''}
+  ${sug.length ? `<div class="alert" style="margin-bottom:12px"><div class="tx"><b>O extrato mostra ${sug.length} pagamento(s) que se repetem</b><span class="small muted">${[sug.length - sugNovas ? `${sug.length - sugNovas} de contas já cadastradas, pagas neste mês` : '', sugNovas ? `${sugNovas} conta(s) ainda não cadastrada(s)` : ''].filter(Boolean).join(' · ')}</span></div><button class="btn sm pri" id="bsug">Conferir</button></div>` : ''}
   <div class="grid g3">
     <div class="card kpi"><div class="lb">Previsto no mês</div><div class="v">${fmtR(prev)}</div><div class="s">${fx.length} contas ativas</div></div>
     <div class="card kpi"><div class="lb">Pago</div><div class="v pos">${fmtR(pago)}</div><div class="s">${Object.keys(pg).filter(id => fx.some(f => f.id === id)).length} de ${fx.length}${terceiros ? ` · ${fmtR(terceiros)} por terceiros` : ''}</div></div>
@@ -1714,6 +1716,7 @@ function vFixas(el) {
   ligarTopo(el);
   el.querySelector('#bnova').onclick = () => editarFixa();
   el.querySelector('#blista').onclick = abrirLista;
+  const bs = el.querySelector('#bsug'); if (bs) bs.onclick = () => conferirLista(sug, {fixo: m});
   el.querySelectorAll('#segg button').forEach(b => b.onclick = () => { ui.grupo = b.dataset.g; render(); });
   el.querySelector('#bacerto').onclick = () => { ui.acerto = {grupo: ui.grupo, previstos: false}; ui.view = 'acerto'; render(); scrollTo(0, 0); };
   el.querySelectorAll('[data-ed]').forEach(b => b.onclick = () => editarFixa(S.fixas.find(f => f.id === b.dataset.ed)));
@@ -1765,19 +1768,58 @@ function pagarFixa(id, m) {
 }
 
 /* ---------------- importar lista de contas (arquivo ou colado da planilha) ---------------- */
-// colunas: nome; valor; dia; referente a; quem paga. Só o nome é obrigatório.
+// colunas: nome; valor; dia; referente a; quem paga; pago; extrato. Só o nome é obrigatório.
+// uma linha "mes;2026-12" diz de que mês são os valores
 function lerListaContas(txt) {
-  const linhas = txt.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
+  let mes = '';
+  const linhas = txt.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => { const m = l.match(/^\s*m[eê]s\s*[;\t]\s*(\d{4}-\d{2})/i); if (m) mes = m[1]; return l.trim() && !m; });
   const sep = linhas.some(l => l.includes('\t')) ? '\t' : ';';
   const colunas = linhas.map(l => l.split(sep).map(x => x.trim().replace(/^"(.*)"$/, '$1')));
   const cab = colunas.findIndex(c => norm(c[0] || '') === 'NOME');
-  const pos = {nome: 0, valor: 1, dia: 2, grupo: 3, paga: 4};
-  if (cab >= 0) colunas[cab].forEach((c, i) => { const n = norm(c); const k = /^VALOR/.test(n) ? 'valor' : /^(DIA|VENC)/.test(n) ? 'dia' : /^(REFERENTE|GRUPO)/.test(n) ? 'grupo' : /PAGA/.test(n) ? 'paga' : ''; if (k) pos[k] = i; });
-  return colunas.slice(cab + 1).map(c => {
+  const pos = {nome: 0, valor: 1, dia: 2, grupo: 3, paga: 4, pago: -1, extrato: -1};
+  if (cab >= 0) colunas[cab].forEach((c, i) => { const n = norm(c); const k = /^VALOR/.test(n) ? 'valor' : /^(DIA|VENC)/.test(n) ? 'dia' : /^(REFERENTE|GRUPO)/.test(n) ? 'grupo' : /^PAGO/.test(n) ? 'pago' : /^EXTRATO/.test(n) ? 'extrato' : /PAGA/.test(n) ? 'paga' : ''; if (k) pos[k] = i; });
+  const itens = colunas.slice(cab + 1).map(c => {
     const nome = c[pos.nome] || '', bruto = c[pos.valor] || '', quem = norm(c[pos.paga] || '');
     return {nome, valor: Math.abs(parseBR(bruto)), dia: Math.min(31, Math.max(0, parseInt(c[pos.dia], 10) || 0)), grupo: c[pos.grupo] || '',
-      pagaPor: quem ? pagadores().find(p => norm(p.nome) === quem)?.id || '' : '', encerrada: /ENCERRAD/.test(norm(bruto))};
+      pagaPor: quem ? pagadores().find(p => norm(p.nome) === quem)?.id || '' : '', encerrada: /ENCERRAD/.test(norm(bruto)),
+      previsto: /^N/.test(norm(c[pos.pago] || '')), termo: c[pos.extrato] || ''};
   }).filter((x, i) => x.nome && !/^TOTAL\b/.test(norm(x.nome)) && !(i === 0 && cab < 0 && !x.valor && !x.encerrada && /[A-Za-z]{3}/.test(String(colunas[0][1] || ''))));
+  itens.mes = mes;
+  return itens;
+}
+/* ---------------- pagamentos que se repetem nos extratos importados ---------------- */
+const NAO_E_CONTA = /APLIC|RESGATE|FATURA|CARTAO|CARTOES|\bIOF\b|JUROS|SAQUE|REND PAGO/;
+const chaveConta = desc => chaveEstab(String(desc).replace(/\d{2}\/\d{2}(\/\d{2,4})?/g, ' '));
+// a conta é reconhecida pelo termo guardado nela; sem ele, pelas palavras do nome
+function casaConta(f, k) {
+  if (f.termo) return k.includes(norm(f.termo));
+  const palavras = norm(f.nome).split(/[^A-Z0-9]+/).filter(p => p.length >= 4);
+  return palavras.length > 0 && palavras.every(p => k.includes(p));
+}
+function sugestoesExtrato(m) {
+  const janela = [0, 1, 2, 3, 4, 5, 6].map(i => addMes(m, -i));
+  const deb = S.lancamentos.filter(l => l.valor < 0 && l.origem !== 'fixa' && janela.includes(l.data.slice(0, 7)) && conta(l.conta)?.tipo === 'banco' && cat(l.cat).tipo !== 'neutro' && !NAO_E_CONTA.test(norm(l.desc)));
+  const doMes = ls => ls.filter(l => l.data.slice(0, 7) === m), soma = ls => -ls.reduce((s, l) => s + l.valor, 0), ultima = ls => ls.map(l => l.data).sort().pop() || '';
+  const out = [], usados = new Set();
+  // contas já cadastradas: o pagamento apareceu no extrato deste mês
+  for (const f of S.fixas.filter(f => f.ativa !== false && !S.pagFixas[m]?.[f.id])) {
+    const ls = doMes(deb).filter(l => !usados.has(l.id) && casaConta(f, chaveConta(l.desc)));
+    if (!ls.length) continue;
+    ls.forEach(l => usados.add(l.id));
+    out.push({fixa: f.id, nome: f.nome, valor: soma(ls), data: ultima(ls), conta: ls[0].conta, sugestao: true, termo: f.termo || ''});
+  }
+  // pagamentos de contas já baixadas não voltam como novidade
+  const fora = new Set(S.config.naoContas || []), grupos = {};
+  for (const l of deb) { const k = chaveConta(l.desc); if (k && !usados.has(l.id) && !fora.has(k) && !S.fixas.some(f => casaConta(f, k))) (grupos[k] = grupos[k] || []).push(l); }
+  // novas: o mesmo pagamento em 3 meses ou mais e ainda ativo
+  for (const [k, ls] of Object.entries(grupos)) {
+    const meses = [...new Set(ls.map(l => l.data.slice(0, 7)))].sort(), ult = meses[meses.length - 1];
+    if (meses.length < 3 || ult < addMes(m, -2)) continue;
+    const dias = ls.map(l => +l.data.slice(8)).sort((a, b) => a - b), agora = doMes(ls);
+    out.push({nome: k, termo: k, valor: soma(agora.length ? agora : ls.filter(l => l.data.startsWith(ult))), dia: dias[Math.floor(dias.length / 2)], data: ultima(agora), conta: ls[0].conta,
+      grupo: '', pagaPor: '', previsto: !agora.length, sugestao: true, nova: true, vezes: meses.length});
+  }
+  return out;
 }
 function abrirLista() {
   const box = modal(`<h3>Importar lista de contas</h3><div class="filete"></div>
@@ -1793,38 +1835,51 @@ function abrirLista() {
     conferirLista(itens);
   };
 }
-function conferirLista(itens) {
-  const pags = pagadores();
-  itens.forEach(x => { x.atual = S.fixas.find(f => norm(f.nome) === norm(x.nome)); x.sel = x.valor > 0 && !x.encerrada; });
+function conferirLista(itens, {fixo} = {}) {
+  const pags = pagadores(), mes = fixo || itens.mes || ui.mes;
+  itens.forEach(x => {
+    x.atual = x.fixa ? S.fixas.find(f => f.id === x.fixa) : S.fixas.find(f => norm(f.nome) === norm(x.nome) || (x.termo && f.termo && norm(f.termo) === norm(x.termo)));
+    x.sel = x.valor > 0 && !x.encerrada;
+  });
+  const soltas = S.fixas.filter(f => f.ativa !== false && !f.termo);
+  const nota = x => x.nova ? `vista em ${x.vezes} meses · ${x.previsto ? 'sem pagamento neste mês' : 'paga em ' + fmtData(x.data)}`
+    : x.sugestao ? `paga em ${fmtData(x.data)}, achada no extrato`
+    : [x.atual ? 'já cadastrada: só registra o valor do mês' : '', x.previsto ? 'vista em meses anteriores: não marca como paga' : ''].filter(Boolean).join(' · ');
   const box = modal(`<h3>Conferir ${itens.length} contas</h3><div class="filete"></div>
-    <div class="frow"><div class="fld"><label>Mês dos valores</label><input class="in" type="month" id="lm" value="${ui.mes}"></div>
+    <div class="frow"><div class="fld"><label>Mês dos valores</label><input class="in" type="month" id="lm" value="${mes}" ${fixo ? 'disabled' : ''}></div>
     <div class="fld"><label class="chk" style="margin-top:22px"><input type="checkbox" id="lp" checked> marcar como pagas nesse mês</label><div class="help">Não cria lançamento: o débito já vem no extrato do banco.</div></div></div>
     <datalist id="lg">${nomesGrupos().map(g => `<option value="${esc(g)}">`).join('')}</datalist>
     <div class="tw" style="max-height:52vh"><table class="t"><thead><tr><th></th><th>Conta</th><th class="r">Valor</th><th>Dia</th><th>Referente a</th><th>Quem paga</th></tr></thead><tbody>
-    ${itens.map((x, i) => `<tr><td><input type="checkbox" data-s="${i}" ${x.sel ? 'checked' : ''}></td><td>${esc(x.nome)}${x.atual ? '<div class="small muted">já cadastrada: só registra o valor do mês</div>' : ''}</td><td class="r">${fmtR(x.valor)}</td>
-      <td><input class="in" data-d="${i}" type="number" min="1" max="31" value="${x.atual ? x.atual.dia : x.dia || ''}" style="width:70px" ${x.atual ? 'disabled' : ''}></td>
-      <td><input class="in" data-g="${i}" list="lg" value="${esc(x.atual ? x.atual.grupo || '' : x.grupo)}" placeholder="minhas" style="width:170px" ${x.atual ? 'disabled' : ''}></td>
-      <td><select class="in" data-q="${i}" ${x.atual ? 'disabled' : ''}><option value="">Eu</option>${pags.map(p => `<option value="${p.id}" ${(x.atual ? x.atual.pagaPor : x.pagaPor) === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('')}</select></td></tr>`).join('')}
+    ${itens.map((x, i) => { const a = x.atual; return `<tr><td><input type="checkbox" data-s="${i}" ${x.sel ? 'checked' : ''}></td>
+      <td>${x.nova && !a ? `<input class="in" data-n="${i}" value="${esc(x.nome)}" style="width:240px">${soltas.length ? `<select class="in" data-v="${i}" style="width:240px;margin-top:4px"><option value="">conta nova</option>${soltas.map(f => `<option value="${f.id}">é a conta “${esc(f.nome)}”</option>`).join('')}</select>` : ''}` : esc(a ? a.nome : x.nome)}<div class="small muted">${esc(nota(x))}</div></td><td class="r">${fmtR(x.valor)}</td>
+      <td><input class="in" data-d="${i}" type="number" min="1" max="31" value="${a ? a.dia : x.dia || ''}" style="width:70px" ${a ? 'disabled' : ''}></td>
+      <td><input class="in" data-g="${i}" list="lg" value="${esc(a ? a.grupo || '' : x.grupo || '')}" placeholder="minhas" style="width:150px" ${a ? 'disabled' : ''}></td>
+      <td><select class="in" data-q="${i}" ${a ? 'disabled' : ''}><option value="">Eu</option>${pags.map(p => `<option value="${p.id}" ${(a ? a.pagaPor : x.pagaPor) === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('')}</select></td></tr>`; }).join('')}
     </tbody></table></div>
-    <div class="help">Sem o dia do vencimento, a conta fica para o fim do mês.</div>
+    <div class="help">${itens.some(x => x.nova) ? 'O que ficar desmarcado não volta a ser sugerido.' : 'Sem o dia do vencimento, a conta fica para o fim do mês.'}</div>
     <div class="acts"><button class="btn" id="lcan">Cancelar</button><button class="btn pri" id="limp">Importar</button></div>`, {lg: true});
   box.querySelector('#lcan').onclick = fecharModal;
   box.querySelector('#limp').onclick = () => {
-    const m = box.querySelector('#lm').value || ui.mes, pagar = box.querySelector('#lp').checked;
+    const m = box.querySelector('#lm').value || mes, pagar = box.querySelector('#lp').checked;
     let novas = 0, pagas = 0;
     itens.forEach((x, i) => {
-      if (!box.querySelector(`[data-s="${i}"]`).checked) return;
-      let f = x.atual;
+      const campo = a => box.querySelector(`[data-${a}="${i}"]`);
+      if (!campo('s').checked) { if (x.nova && !x.atual) (S.config.naoContas = S.config.naoContas || []).push(x.termo); return; }
+      let f = x.atual || S.fixas.find(y => y.id === campo('v')?.value);
       if (!f) {
-        f = {id: uid(), nome: x.nome, valor: x.valor, dia: +box.querySelector(`[data-d="${i}"]`).value || 31, cat: '', conta: '', dono: 'casal', ativa: true, cada: 1,
-          grupo: arrumarGrupo(box.querySelector(`[data-g="${i}"]`).value), pagaPor: box.querySelector(`[data-q="${i}"]`).value, desde: m < mesAtual() ? m : mesAtual()};
+        f = {id: uid(), nome: campo('n')?.value.trim() || x.nome, valor: x.valor, dia: +campo('d').value || 31, cat: '', conta: x.conta || '', dono: 'casal', ativa: true, cada: 1,
+          grupo: arrumarGrupo(campo('g').value), pagaPor: campo('q').value, desde: m < mesAtual() ? m : mesAtual()};
         S.fixas.push(f); novas++;
-      } else if (f.desde && f.desde > m) f.desde = m;
-      if (pagar && x.valor > 0 && !S.pagFixas[m]?.[f.id]) {
-        (S.pagFixas[m] = S.pagFixas[m] || {})[f.id] = {valor: x.valor, data: vencimentoFixa(f, m), conta: '', lanc: null, pagaPor: f.pagaPor || '', por: USER.nome}; pagas++;
+      } else {
+        if (f.desde && f.desde > m) f.desde = m;
+        if (f.dia === 31 && x.dia) f.dia = x.dia;
+      }
+      if (x.termo && !f.termo) f.termo = x.termo;
+      if (pagar && !x.previsto && x.valor > 0 && !S.pagFixas[m]?.[f.id]) {
+        (S.pagFixas[m] = S.pagFixas[m] || {})[f.id] = {valor: x.valor, data: x.data || vencimentoFixa(f, m), conta: x.conta || '', lanc: null, pagaPor: f.pagaPor || '', por: USER.nome}; pagas++;
       }
     });
-    salvar(); fecharModal(); ui.mes = m; ui.grupo = ''; render(); toast(`${novas} conta(s) criada(s) · ${pagas} valor(es) registrado(s) em ${nomeMes(m)}`, 6000);
+    salvar(); fecharModal(); ui.mes = m; ui.grupo = ''; render(); toast(`${novas} conta(s) criada(s) · ${pagas} pagamento(s) registrado(s) em ${nomeMes(m)}`, 6000);
   };
 }
 
